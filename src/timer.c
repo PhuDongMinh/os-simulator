@@ -17,10 +17,11 @@ static uint64_t _time;
 static int timer_started = 0;
 static int timer_stop = 0;
 
+printf("Time slot %3lu\n", current_time());
 
 static void * timer_routine(void * args) {
 	while (!timer_stop) {
-		printf("Time slot %3lu\n", current_time());
+		//printf("Time slot %3lu\n", current_time());
 		int fsh = 0;
 		int event = 0;
 		/* Wait for all devices have done the job in current
@@ -42,8 +43,13 @@ static void * timer_routine(void * args) {
 		}
 
 		/* Increase the time slot */
+
+		if (fsh == event) {
+			break;
+		}
 		_time++;
 		
+		printf("Time slot %3lu\n", current_time());		
 		/* Let devices continue their job */
 		for (temp = dev_list; temp != NULL; temp = temp->next) {
 			pthread_mutex_lock(&temp->id.timer_lock);
@@ -51,9 +57,7 @@ static void * timer_routine(void * args) {
 			pthread_cond_signal(&temp->id.timer_cond);
 			pthread_mutex_unlock(&temp->id.timer_lock);
 		}
-		if (fsh == event) {
-			break;
-		}
+
 	}
 	pthread_exit(args);
 }
