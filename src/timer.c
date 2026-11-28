@@ -20,6 +20,9 @@ static int timer_stop = 0;
 printf("Time slot %3lu\n", current_time());
 
 static void * timer_routine(void * args) {
+	/* Slot 0 header: printed before any device can run (the loader and
+	 * CPU threads are created after start_timer()). */
+	printf("Time slot %3lu\n", current_time());
 	while (!timer_stop) {
 		//printf("Time slot %3lu\n", current_time());
 		int fsh = 0;
