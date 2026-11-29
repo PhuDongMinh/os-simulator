@@ -149,5 +149,9 @@ switch (ins.opcode)
 	default:
 		stat = 1;
 	}
+	/* The instruction touched a region a queued DMA copy still uses and
+	 * did nothing: rewind pc so it runs again once the process is woken. */
+	if (stat == LIBMEM_DMA_BUSY)
+		proc->pc--;
 	return stat;
 }

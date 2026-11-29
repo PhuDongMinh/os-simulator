@@ -151,6 +151,14 @@ struct pcb_t
 	uint32_t bp;			 // Break pointer
 
 	int kmap_slot[PAGING_MAX_SYMTBL_SZ];   //Anh xa rgid cua proc -> slot trong os.mm->symrgtbl (-1 neu trong)
+
+	/* DMA busy marks of this process's regions, by rgid:
+	 * [0] user region (alloc), [1] kernel region (kmalloc).
+	 * rd: queued DMA runs that READ the region, wr: runs that WRITE it.
+	 * Set by libmem_dma_memcpy, cleared by the DMA interrupt handler;
+	 * protected by dma_busy_lock (libmem.c). */
+	int dma_rd_busy[2][PAGING_MAX_SYMTBL_SZ];
+	int dma_wr_busy[2][PAGING_MAX_SYMTBL_SZ];
 };
 
 /* Kernel structure */

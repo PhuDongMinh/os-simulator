@@ -40,10 +40,10 @@ int do_dma(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t
  */
 
 /*
- * Called by the worker after a request ran, before the process is told it
- * is finished (status 0 = copied, -1 = failed). It is the place to unpin
- * the frames used by the request. It runs on the worker thread, so it must
- * be short.
+ * Completion function of a request (status 0 = copied, -1 = failed). It is
+ * the place to unpin the frames used by the request. It is called by the
+ * DMA interrupt handler, on the CPU thread that handles the IRQ (see
+ * dma_handle_irqs), with no OS lock held; it must be short.
  */
 typedef void (*dma_done_fn)(void *ctx, int status);
 
@@ -55,15 +55,51 @@ typedef void (*dma_done_fn)(void *ctx, int status);
 int dma_submit(uint32_t pid, uint64_t source, uint64_t destination, uint64_t length,
                dma_done_fn done, void *ctx);
 
-/* Number of requests of process pid that are queued or running. */
+/* Number of requests of process pid whose IRQ has not been handled yet. */
 int dma_pending_for(uint32_t pid);
 
 /*
- * dma_process_exit - called when process pid has run its last instruction.
- * Waits until all its requests completed (so its frames are no longer in use
- * by the DMA), drops its bookkeeping, and returns how many of them failed.
+ * dma_handle_irqs - DMA interrupt handler. When the DMA finishes a request
+ * it raises an IRQ (queues the request); a CPU calls this between two
+ * instructions to handle every raised IRQ: log, completion function,
+ * accounting. cpu_id is the handling CPU (-1: the OS at shutdown).
+ * Call with no lock held. Returns the number of IRQs handled.
  */
-int dma_process_exit(uint32_t pid);
+int dma_handle_irqs(int cpu_id);
+
+/* dma_process_exit() result: the process was parked */
+#define DMA_PARKED (-1)
+
+/*
+ * dma_process_exit - called by CPU cpu_id when process proc has run its
+ * last instruction. Never blocks.
+ *  - No request left: drops its bookkeeping and returns how many of its
+ *    requests failed (>= 0); the caller releases the process now.
+ *  - Requests still in flight: PARKS the process and returns DMA_PARKED.
+ *    The caller must not touch it any more: the interrupt handler that
+ *    handles its last IRQ releases it (its frames stay valid until then).
+ */
+int dma_process_exit(struct pcb_t *proc, int cpu_id);
+
+/* dma_block() result: the process was blocked */
+#define DMA_BLOCKED 1
+
+/*
+ * dma_block - called by CPU cpu_id when the current instruction of proc
+ * returned LIBMEM_DMA_BUSY (it touches a region a queued DMA copy still
+ * uses; pc is already rewound). Never blocks the CPU.
+ *  - Some DMA IRQ of the process is still to be handled: the process leaves
+ *    the running list, becomes BLOCKED and DMA_BLOCKED is returned; the
+ *    caller must drop it. The handler of its next IRQ puts it back in the
+ *    ready queue, and it retries the instruction.
+ *  - Otherwise (all its IRQs handled meanwhile): returns 0, the caller
+ *    keeps the process and the instruction is retried next slot.
+ */
+int dma_block(struct pcb_t *proc, int cpu_id);
+
+/* Number of processes waiting for DMA IRQs (parked + blocked). A CPU must
+ * not stop while it is non-zero: it has to handle those IRQs. */
+int dma_waiting_count(void);
 
 #ifdef __cplusplus
 }

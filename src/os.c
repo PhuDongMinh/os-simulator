@@ -70,42 +70,66 @@ struct cpu_args {
 	int id;
 };
 
+/* Release everything a finished process owns (defined after the DMA
+ * service). cpu_id: the CPU doing it, -1 for the OS at shutdown. */
+static void proc_cleanup(struct pcb_t *proc, int cpu_id, int dma_failed);
+
 /* ------------------------------------------------------------------------
  * DMA service: a queue of copy requests and ONE worker thread that drives
  * the RTL simulation. A CPU only queues a request (dma_submit) and goes on
  * with its next instruction.
  *
+ * Completion is interrupt driven (spec Figure 8):
+ *   1. the worker (DMA controller) runs the copy, then RAISES AN IRQ: it
+ *      appends the finished request to the interrupt queue and returns to
+ *      the next request. It does no completion work itself.
+ *   2. every CPU checks the interrupt queue between instructions (once per
+ *      slot, dma_handle_irqs) and
+ *   3. runs the interrupt handler: logs the event, calls the request's
+ *      completion function (unpins its frames, clears the region busy
+ *      marks), updates the per process accounting and wakes the process if
+ *      it was blocked on a busy region (dma_block).
+ *
  * The worker is not a timer device: the RTL has its own clock and runs at
- * its own pace, so the simulated slots do not wait for it. The only place
- * where a CPU waits for the DMA is when a process ends
- * (dma_process_exit), so that its frames are not reused while the RTL is
- * still writing them.
+ * its own pace, so the simulated slots do not wait for it, and no CPU ever
+ * waits for the DMA. A process that ends while some of its requests are in
+ * flight is PARKED (dma_process_exit): the CPU moves on to another process
+ * and the handler of the process's last IRQ releases its memory, so its
+ * frames are never reused while the RTL may still write them.
  * ------------------------------------------------------------------------ */
 #ifdef USE_DMA
 
 struct dma_req {
+	uint64_t id;                /* request number, for the logs */
 	uint32_t pid;
 	uint64_t src;
 	uint64_t dst;
 	uint64_t len;
 	dma_done_fn done;
 	void *ctx;
+	int status;                 /* set by the worker: 0 copied, -1 failed */
 	struct dma_req *next;
 };
 
 /* Per process bookkeeping */
 struct dma_acct {
 	uint32_t pid;
-	int pending;                /* queued or running */
+	int pending;                /* IRQ not handled yet */
 	int failed;                 /* finished with an error */
+	struct pcb_t *parked;       /* ended process waiting for its IRQs */
+	struct pcb_t *blocked;      /* process waiting for a busy region */
 	struct dma_acct *next;
 };
 
 static pthread_mutex_t dma_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dma_work = PTHREAD_COND_INITIALIZER;     /* worker: a request or stop */
-static pthread_cond_t dma_finished = PTHREAD_COND_INITIALIZER; /* waiters: a request completed */
-static struct dma_req *dma_head = NULL;
+static atomic_int dma_waiting = 0;          /* parked + blocked processes */
+static struct dma_req *dma_head = NULL;     /* requests waiting for the worker */
 static struct dma_req *dma_tail = NULL;
+static struct dma_req *irq_head = NULL;     /* raised IRQs waiting for a CPU */
+static struct dma_req *irq_tail = NULL;
+static atomic_int irq_count = 0;            /* length of the IRQ queue (lock-free check) */
+static uint64_t dma_next_id = 1;
 static struct dma_acct *dma_accts = NULL;
 static int dma_running = 0;
 static int dma_stop = 0;
@@ -128,6 +152,20 @@ static struct dma_acct *dma_acct_find(uint32_t pid, int create)
 	a->next = dma_accts;
 	dma_accts = a;
 	return a;
+}
+
+/* Unlink and free a. dma_lock must be held */
+static void dma_acct_remove(struct dma_acct *a)
+{
+	struct dma_acct **pp;
+
+	for (pp = &dma_accts; *pp != NULL; pp = &(*pp)->next) {
+		if (*pp == a) {
+			*pp = a->next;
+			free(a);
+			return;
+		}
+	}
 }
 
 int dma_submit(uint32_t pid, uint64_t source, uint64_t destination, uint64_t length,
@@ -153,6 +191,7 @@ int dma_submit(uint32_t pid, uint64_t source, uint64_t destination, uint64_t len
 		return -1;
 	}
 	acct->pending++;
+	req->id = dma_next_id++;
 	if (dma_tail != NULL)
 		dma_tail->next = req;
 	else
@@ -176,26 +215,151 @@ int dma_pending_for(uint32_t pid)
 	return n;
 }
 
-int dma_process_exit(uint32_t pid)
+/*
+ * Interrupt handler of the DMA, run on CPU cpu_id (-1: the OS itself, at
+ * shutdown). Handles every IRQ raised so far, in order. Called with no lock
+ * held. Returns the number of IRQs handled.
+ */
+int dma_handle_irqs(int cpu_id)
+{
+	int n = 0;
+
+	/* Cheap check, done by every CPU every slot */
+	if (atomic_load(&irq_count) == 0)
+		return 0;
+
+	while (1) {
+		struct dma_req *req;
+		struct dma_acct *a;
+
+		pthread_mutex_lock(&dma_lock);
+		req = irq_head;
+		if (req == NULL) {
+			pthread_mutex_unlock(&dma_lock);
+			break;
+		}
+		irq_head = req->next;
+		if (irq_head == NULL)
+			irq_tail = NULL;
+		atomic_fetch_sub(&irq_count, 1);
+		pthread_mutex_unlock(&dma_lock);
+
+		if (cpu_id >= 0)
+			printf("\tCPU %d: IRQ DMA #%llu (PID %2u, %llu bytes) %s -> handler\n",
+			       cpu_id, (unsigned long long)req->id, req->pid,
+			       (unsigned long long)req->len,
+			       req->status == 0 ? "done" : "FAILED");
+		else
+			printf("\tOS: IRQ DMA #%llu (PID %2u, %llu bytes) %s -> handler\n",
+			       (unsigned long long)req->id, req->pid,
+			       (unsigned long long)req->len,
+			       req->status == 0 ? "done" : "FAILED");
+
+		/* Completion work of the request (unpin its frames) */
+		if (req->done != NULL)
+			req->done(req->ctx, req->status);
+
+		/* Accounting. A process blocked on a busy region is woken (its
+		 * regions may be free now: it retries its instruction). If this
+		 * was the last IRQ of a parked (ended) process, take it: this
+		 * handler releases its memory now. */
+		struct pcb_t *reap = NULL;
+		struct pcb_t *wake = NULL;
+		int reap_failed = 0;
+
+		pthread_mutex_lock(&dma_lock);
+		a = dma_acct_find(req->pid, 0);
+		if (a != NULL) {
+			a->pending--;
+			if (req->status != 0)
+				a->failed++;
+			if (a->blocked != NULL) {
+				wake = a->blocked;
+				a->blocked = NULL;
+			}
+			if (a->pending == 0 && a->parked != NULL) {
+				reap = a->parked;
+				reap_failed = a->failed;
+				dma_acct_remove(a);
+			}
+		}
+		pthread_mutex_unlock(&dma_lock);
+
+		free(req);
+		n++;
+
+		if (wake != NULL) {
+			if (cpu_id >= 0)
+				printf("\tCPU %d: wake PID %2d (DMA IRQ), back to ready queue\n",
+				       cpu_id, wake->pid);
+			add_proc(wake);
+			atomic_fetch_sub(&dma_waiting, 1);
+		}
+		if (reap != NULL) {
+			proc_cleanup(reap, cpu_id, reap_failed);
+			/* only now: an idle CPU must not stop before the cleanup */
+			atomic_fetch_sub(&dma_waiting, 1);
+		}
+	}
+	return n;
+}
+
+int dma_block(struct pcb_t *proc, int cpu_id)
+{
+	struct dma_acct *a;
+
+	pthread_mutex_lock(&dma_lock);
+	a = dma_acct_find(proc->pid, 0);
+	if (a == NULL || a->pending == 0) {
+		/* Every IRQ of the process was handled meanwhile, so its
+		 * regions are free: no wait, the instruction is retried. */
+		pthread_mutex_unlock(&dma_lock);
+		return 0;
+	}
+	/* pending > 0 under dma_lock: an IRQ of this process is still to be
+	 * handled, and its handler (which takes dma_lock) will wake us. */
+	finish_proc(proc);              /* leave the running list first */
+	a->blocked = proc;
+	atomic_fetch_add(&dma_waiting, 1);
+	printf("\tCPU %d: PID %2d blocked, waits for DMA IRQ (%d pending)\n",
+	       cpu_id, proc->pid, a->pending);
+	pthread_mutex_unlock(&dma_lock);
+	return DMA_BLOCKED;
+}
+
+int dma_process_exit(struct pcb_t *proc, int cpu_id)
 {
 	struct dma_acct *a;
 	int failed = 0;
 
 	pthread_mutex_lock(&dma_lock);
-	a = dma_acct_find(pid, 0);
+	a = dma_acct_find(proc->pid, 0);
+	if (a != NULL && a->pending > 0) {
+		/* Requests still in flight: park the process, do not wait.
+		 * Decided under dma_lock, so the last IRQ cannot be missed:
+		 * either it is handled before (pending == 0, cleaned up here)
+		 * or after (its handler sees "parked" and cleans up). */
+		finish_proc(proc);      /* leave the running list BEFORE the
+					 * handler may free the PCB */
+		a->parked = proc;
+		atomic_fetch_add(&dma_waiting, 1);
+		if (cpu_id >= 0)
+			printf("\tCPU %d: PID %2d ended, waits for %d DMA IRQ(s): parked\n",
+			       cpu_id, proc->pid, a->pending);
+		pthread_mutex_unlock(&dma_lock);
+		return DMA_PARKED;
+	}
 	if (a != NULL) {
-		struct dma_acct **pp;
-
-		while (a->pending > 0)
-			pthread_cond_wait(&dma_finished, &dma_lock);
 		failed = a->failed;
-		for (pp = &dma_accts; *pp != a; pp = &(*pp)->next)
-			;
-		*pp = a->next;
-		free(a);
+		dma_acct_remove(a);
 	}
 	pthread_mutex_unlock(&dma_lock);
 	return failed;
+}
+
+int dma_waiting_count(void)
+{
+	return atomic_load(&dma_waiting);
 }
 
 /* The only thread that touches the RTL simulation */
@@ -205,8 +369,6 @@ static void *dma_worker(void *arg)
 
 	while (1) {
 		struct dma_req *req;
-		struct dma_acct *a;
-		int rc;
 
 		pthread_mutex_lock(&dma_lock);
 		while (dma_head == NULL && !dma_stop)
@@ -222,20 +384,19 @@ static void *dma_worker(void *arg)
 			dma_tail = NULL;
 		pthread_mutex_unlock(&dma_lock);
 
-		rc = do_dma(NULL, req->src, req->dst, req->len);
-		if (req->done != NULL)
-			req->done(req->ctx, rc);
+		req->status = do_dma(NULL, req->src, req->dst, req->len);
 
+		/* Raise the IRQ: hand the finished request to the CPUs. Its
+		 * frames stay pinned until a CPU runs the handler. */
+		req->next = NULL;
 		pthread_mutex_lock(&dma_lock);
-		a = dma_acct_find(req->pid, 0);
-		if (a != NULL) {
-			a->pending--;
-			if (rc != 0)
-				a->failed++;
-		}
-		pthread_cond_broadcast(&dma_finished);
+		if (irq_tail != NULL)
+			irq_tail->next = req;
+		else
+			irq_head = req;
+		irq_tail = req;
+		atomic_fetch_add(&irq_count, 1);
 		pthread_mutex_unlock(&dma_lock);
-		free(req);
 	}
 	return NULL;
 }
@@ -275,6 +436,11 @@ static void dma_service_stop(void)
 	pthread_mutex_unlock(&dma_lock);
 	pthread_join(dma_thread, NULL);
 
+	/* The CPUs stop only when no process is parked, so normally nothing
+	 * is left; handle stragglers anyway (this also cleans up a process
+	 * still parked) so that no frame stays pinned. */
+	dma_handle_irqs(-1);
+
 	pthread_mutex_lock(&dma_lock);
 	dma_running = 0;
 	while (dma_accts != NULL) {
@@ -302,9 +468,28 @@ int dma_pending_for(uint32_t pid)
 	return 0;
 }
 
-int dma_process_exit(uint32_t pid)
+int dma_handle_irqs(int cpu_id)
 {
-	(void)pid;
+	(void)cpu_id;
+	return 0;
+}
+
+int dma_process_exit(struct pcb_t *proc, int cpu_id)
+{
+	(void)proc;
+	(void)cpu_id;
+	return 0;
+}
+
+int dma_block(struct pcb_t *proc, int cpu_id)
+{
+	(void)proc;
+	(void)cpu_id;
+	return 0;
+}
+
+int dma_waiting_count(void)
+{
 	return 0;
 }
 
@@ -313,6 +498,55 @@ static void dma_service_stop(void)
 }
 
 #endif /* USE_DMA */
+
+/*
+ * proc_cleanup - release a process that ran its last instruction and has no
+ * DMA request left (called by the CPU that ran it, or by the DMA interrupt
+ * handler that handled its last IRQ). Prints "Processed .. has finished".
+ * Order (API_CONTRACT §4.5): unregister -> kernel regions -> user memory
+ * -> mm -> running list -> PCB.
+ */
+static void proc_cleanup(struct pcb_t *proc, int cpu_id, int dma_failed)
+{
+	if (dma_failed > 0)
+		printf("\tCPU %d: PID %2d: %d DMA request(s) failed\n",
+		       cpu_id, proc->pid, dma_failed);
+
+	/* 1. Unregister: syscalls can no longer find this PCB */
+	pthread_mutex_lock((pthread_mutex_t *)proc->krnl->registry_lock);
+	for (int j = 0; j < MAX_PROCESS_REGISTRY; j++) {
+		if (proc->krnl->proc_registry[j] == proc) {
+			proc->krnl->proc_registry[j] = NULL;
+			break;
+		}
+	}
+	pthread_mutex_unlock((pthread_mutex_t *)proc->krnl->registry_lock);
+#ifdef MM_PAGING
+	/* 2. Kernel regions owned by the process */
+	for (int k = 0; k < PAGING_MAX_SYMTBL_SZ; k++) {
+		if (proc->kmap_slot[k] != -1)
+			__kfree(proc, 0, k);
+	}
+
+	/* 3. User memory, then the mm itself */
+	if (proc->mm != NULL) {
+		/* frames, swap slots, page table, FIFO, vm areas */
+		free_pcb_memph(proc);
+		free(proc->mm);
+		proc->mm = NULL;
+	}
+#endif
+	if (cpu_id >= 0)
+		printf("\tCPU %d: Processed %2d has finished\n", cpu_id, proc->pid);
+	else
+		printf("\tOS: Processed %2d has finished\n", proc->pid);
+	/* 4. Leave the scheduler's running list, then free the PCB */
+	finish_proc(proc);
+	free(proc->code->text);
+	free(proc->code);
+	free(proc->page_table); /* legacy field, may be NULL */
+	free(proc);
+}
 
 /*
  * CPU thread. Rules for the timer:
@@ -327,54 +561,24 @@ static void *cpu_routine(void *args)
 	struct pcb_t *proc = NULL;
 
 	while (1) {
+		/* 0. Interrupt check between instructions (spec Figure 8):
+		 *    run the handler of every IRQ the DMA raised since the
+		 *    last slot, then go on with the current process. */
+		dma_handle_irqs(id);
+
 		/* 1. Handle the current process, if any */
 		if (proc != NULL) {
 			if (proc->pc == proc->code->size) {
-				/* Cleanup order (API_CONTRACT §4.5):
-				 * DMA done -> unregister -> kernel regions -> user memory
-				 * -> mm -> running list -> PCB. */
+				/* Last instruction done. With DMA requests still in
+				 * flight the process is parked (its memory must stay
+				 * until the RTL is done) and the handler of its last IRQ
+				 * cleans it up; this CPU does not wait. */
+				int dma_failed = dma_process_exit(proc, id);
 
-				/* 1. Last instruction done. The process may still have DMA
-				 * requests in flight: wait for them, so that its memory is
-				 * not released while the RTL is writing it. */
-				int dma_failed = dma_process_exit(proc->pid);
-
-				if (dma_failed > 0)
-					printf("\tCPU %d: PID %2d: %d DMA request(s) failed\n",
-					       id, proc->pid, dma_failed);
-
-				/* 2. Unregister: syscalls can no longer find this PCB */
-				pthread_mutex_lock((pthread_mutex_t *)proc->krnl->registry_lock);
-				for (int j = 0; j < MAX_PROCESS_REGISTRY; j++) {
-					if (proc->krnl->proc_registry[j] == proc) {
-						proc->krnl->proc_registry[j] = NULL;
-						break;
-					}
-				}
-				pthread_mutex_unlock((pthread_mutex_t *)proc->krnl->registry_lock);
-#ifdef MM_PAGING
-				/* 3. Kernel regions owned by the process */
-				for (int k = 0; k < PAGING_MAX_SYMTBL_SZ; k++) {
-					if (proc->kmap_slot[k] != -1)
-						__kfree(proc, 0, k);
-				}
-
-				/* 4. User memory, then the mm itself */
-				if (proc->mm != NULL) {
-					/* frames, swap slots, page table, FIFO, vm areas */
-					free_pcb_memph(proc);
-					free(proc->mm);
-					proc->mm = NULL;
-				}
-#endif
-				printf("\tCPU %d: Processed %2d has finished\n",
-				       id, proc->pid);
-				/* 5. Leave the scheduler's running list, then free the PCB */
-				finish_proc(proc);
-				free(proc->code->text);
-				free(proc->code);
-				free(proc->page_table); /* legacy field, may be NULL */
-				free(proc);
+				/* DMA_PARKED: proc may already be freed by a handler on
+				 * another CPU, do not touch it */
+				if (dma_failed != DMA_PARKED)
+					proc_cleanup(proc, id, dma_failed);
 				proc = NULL;
 			} else if (time_left == 0) {
 				/* The process used up its time slice */
@@ -394,7 +598,11 @@ static void *cpu_routine(void *args)
 
 			proc = get_proc();
 			if (proc == NULL) {
-				if (finished) {
+				/* Stop only when no process is parked or blocked: an
+				 * idle CPU keeps ticking to handle their IRQs (step 0).
+				 * The handler re-queues a woken process before it
+				 * lowers the count, so it cannot be missed here. */
+				if (finished && dma_waiting_count() == 0) {
 					printf("\tCPU %d stopped\n", id);
 					break;
 				}
@@ -408,10 +616,22 @@ static void *cpu_routine(void *args)
 		}
 
 		/* 3. Run one instruction in this slot. A failing instruction is
-		 * reported and the process goes on with the next one. */
-		if (proc->pc < proc->code->size && run(proc) != 0)
-			printf("\tCPU %d: PID %2d: instruction at pc=%u failed\n",
-			       id, proc->pid, proc->pc - 1);
+		 * reported and the process goes on with the next one. An
+		 * instruction that hits a region still used by a queued DMA copy
+		 * did nothing (pc rewound): the PROCESS is blocked until a DMA
+		 * IRQ wakes it, and this CPU takes another process next slot. */
+		if (proc->pc < proc->code->size) {
+			int rc = run(proc);
+
+			if (rc == LIBMEM_DMA_BUSY) {
+				if (dma_block(proc, id) == DMA_BLOCKED)
+					proc = NULL;    /* now owned by the handler */
+				/* else: the DMA finished meanwhile, retry next slot */
+			} else if (rc != 0) {
+				printf("\tCPU %d: PID %2d: instruction at pc=%u failed\n",
+				       id, proc->pid, proc->pc - 1);
+			}
+		}
 		time_left--;
 		next_slot(timer_id);
 	}

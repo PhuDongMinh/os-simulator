@@ -25,6 +25,15 @@ extern "C" {
 #define SYSMEM_IO_READ 4
 #define SYSMEM_IO_WRITE 5
 
+/*
+ * Returned by liballoc/libfree/libread/libwrite/libkmem_copy_* when the
+ * instruction touches a region that a queued DMA copy still reads or writes
+ * (RAW / WAR / WAW hazard). Nothing was done: run() rewinds pc so that the
+ * instruction is executed again, and the CPU blocks the PROCESS until the
+ * DMA interrupt handler wakes it (dma_block); the CPU itself never waits.
+ */
+#define LIBMEM_DMA_BUSY 2
+
 extern struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid);
 int liballoc(struct pcb_t *, addr_t, uint32_t);
 int libfree(struct pcb_t *, uint32_t);

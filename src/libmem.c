@@ -23,8 +23,72 @@
 #include <unistd.h>
 #include <pthread.h>
 
+/* Lock order when both are needed (libmem_dma_memcpy only):
+ * mmvm_lock -> kmm_lock -> pgd->lock -> memphy_lock.
+ * Never take mmvm_lock while holding kmm_lock. */
 static pthread_mutex_t mmvm_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t kmm_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ------------------------------------------------------------------------
+ * Regions busy with DMA (hazard tracking)
+ *
+ * libmem_dma_memcpy marks, for every queued run, its source region as
+ * "read by the DMA" and its destination region as "written by the DMA"
+ * (pcb_t.dma_rd_busy / dma_wr_busy); the DMA interrupt handler clears the
+ * marks of the run (dma_unpin_cb). Until then an instruction of the process
+ * must not:
+ *   - read a region the DMA writes                   (RAW: stale data)
+ *   - write/free/realloc a region the DMA reads      (WAR: corrupt source)
+ *   - write/free/realloc a region the DMA writes     (WAW / freed target)
+ * Such an instruction returns LIBMEM_DMA_BUSY without doing anything and
+ * the process is blocked (os.c, dma_block) - not the CPU.
+ * Two dma_memcpy never conflict: the single DMA worker runs them in order.
+ * dma_busy_lock is a leaf lock (nothing is called while holding it).
+ * ------------------------------------------------------------------------ */
+#define DMA_SP_USER   0
+#define DMA_SP_KERNEL 1
+
+static pthread_mutex_t dma_busy_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Add delta to the read (write == 0) or write mark of region rgid */
+static void dma_rg_mark(struct pcb_t *p, int sp, uint32_t rgid, int write, int delta)
+{
+  int *cnt;
+
+  if (p == NULL || rgid >= PAGING_MAX_SYMTBL_SZ)
+    return;
+  pthread_mutex_lock(&dma_busy_lock);
+  cnt = write ? &p->dma_wr_busy[sp][rgid] : &p->dma_rd_busy[sp][rgid];
+  *cnt += delta;
+  if (*cnt < 0)
+    *cnt = 0;
+  pthread_mutex_unlock(&dma_busy_lock);
+}
+
+/*
+ * May the process access region rgid of space sp? for_write: the
+ * instruction modifies or frees the region. Returns 1 (and prints why) if
+ * a queued DMA run still uses it in a conflicting way, 0 otherwise.
+ */
+static int dma_rg_busy(struct pcb_t *p, int sp, uint32_t rgid, int for_write)
+{
+  int wr, rd;
+
+  if (p == NULL || rgid >= PAGING_MAX_SYMTBL_SZ)
+    return 0;
+  pthread_mutex_lock(&dma_busy_lock);
+  wr = p->dma_wr_busy[sp][rgid];
+  rd = p->dma_rd_busy[sp][rgid];
+  pthread_mutex_unlock(&dma_busy_lock);
+
+  if (wr > 0 || (for_write && rd > 0)) {
+    printf("\t[DMA] PID %2u: %s rg%u is busy (DMA %s it), the instruction waits\n",
+           p->pid, sp == DMA_SP_KERNEL ? "kernel" : "user", rgid,
+           wr > 0 ? "writes" : "reads");
+    return 1;
+  }
+  return 0;
+}
 
 /*enlist_vm_freerg_list - add new rg to freerg_list
  *@mm: memory region
@@ -168,6 +232,11 @@ int __free(struct pcb_t *caller, int vmaid, int rgid)
 int liballoc(struct pcb_t *proc, addr_t size, uint32_t reg_index)
 {
   addr_t  addr;
+
+  /* re-binding the id would hide a region the DMA still uses */
+  if (dma_rg_busy(proc, DMA_SP_USER, reg_index, 1))
+    return LIBMEM_DMA_BUSY;
+
   int val = __alloc(proc, 0, reg_index, size, &addr);
   if (val == -1)
   {
@@ -191,6 +260,10 @@ int liballoc(struct pcb_t *proc, addr_t size, uint32_t reg_index)
 
 int libfree(struct pcb_t *proc, uint32_t reg_index)
 {
+  /* the freed range could be reallocated while the DMA still uses it */
+  if (dma_rg_busy(proc, DMA_SP_USER, reg_index, 1))
+    return LIBMEM_DMA_BUSY;
+
   int val = __free(proc, 0, reg_index);
   if (val == -1)
   {
@@ -435,6 +508,10 @@ int libread(
     uint32_t* destination)
 {
   BYTE data;
+
+  /* RAW: the DMA has not written the region yet */
+  if (dma_rg_busy(proc, DMA_SP_USER, source, 0))
+    return LIBMEM_DMA_BUSY;
 printf("%s:%d\n",__func__,__LINE__);
   int val = __read(proc, 0, source, offset, &data);
 
@@ -505,6 +582,10 @@ int libwrite(
     uint32_t destination, // Index of destination register
     addr_t offset)
 {
+  /* WAR / WAW with a queued DMA copy */
+  if (dma_rg_busy(proc, DMA_SP_USER, destination, 1))
+    return LIBMEM_DMA_BUSY;
+
   int val = __write(proc, 0, destination, offset, data);
   if (val == -1)
   {
@@ -784,10 +865,13 @@ int libkmem_free(struct pcb_t *caller, uint32_t reg_index)
  * DMA memcpy support
  *
  * libmem_dma_memcpy() turns "copy SIZE bytes at OFFSET from region SRC to
- * region DST" (regions of the calling process) into a list of PHYSICAL
- * copies and queues them for the DMA worker (dma_submit). It returns as
- * soon as they are queued: the process does not wait for the copy.
+ * region DST" into a list of PHYSICAL copies and queues them for the DMA
+ * worker (dma_submit). It returns as soon as they are queued: the process
+ * does not wait for the copy.
  *
+ *  - SRC and DST are region ids of the calling process: a user region
+ *    (alloc) or, when the id has no user region, a kernel region (kmalloc),
+ *    so user<->kernel and kernel<->kernel copies work (see dma_resolve_rg).
  *  - Both regions must exist and OFFSET + SIZE must fit in both.
  *  - A copy is cut at every page boundary of the source and of the
  *    destination (consecutive virtual pages may sit in distant frames);
@@ -821,9 +905,13 @@ struct dma_run {
   addr_t len;
 };
 
-struct dma_ctx {                /* frames pinned by one queued run */
-  addr_t sfirst, slast;
+struct dma_ctx {                /* what one queued run holds until its IRQ */
+  addr_t sfirst, slast;         /* pinned frames */
   addr_t dfirst, dlast;
+  struct pcb_t *proc;           /* owner of the busy marks; a process is
+                                 * released only after all its IRQs */
+  uint32_t src, dst;            /* region ids marked busy */
+  int ssp, dsp;                 /* their spaces (DMA_SP_USER / _KERNEL) */
 };
 
 static unsigned dma_pin_count[DMA_MAX_FRAMES];
@@ -875,7 +963,8 @@ static void dma_pin_run(const struct dma_run *r, int delta)
   dma_pin_range(c.dfirst, c.dlast, delta);
 }
 
-/* Runs on the DMA worker once a queued run has been executed */
+/* Completion of a queued run: called by the DMA interrupt handler
+ * (dma_handle_irqs, on a CPU thread) once the run's IRQ is handled */
 static void dma_unpin_cb(void *ctx, int status)
 {
   struct dma_ctx *c = (struct dma_ctx *)ctx;
@@ -883,59 +972,128 @@ static void dma_unpin_cb(void *ctx, int status)
   (void)status;
   dma_pin_range(c->sfirst, c->slast, -1);
   dma_pin_range(c->dfirst, c->dlast, -1);
+  /* the regions are free for the process again (the handler then wakes
+   * the process if it was blocked on them) */
+  dma_rg_mark(c->proc, c->ssp, c->src, 0, -1);
+  dma_rg_mark(c->proc, c->dsp, c->dst, 1, -1);
   free(c);
 }
 
 /*
- * Page table lookup used to translate addresses: returns the PTE of page
- * pgn of the caller. It is a hook so that tests can substitute it.
- * MM64: pte_get_entry() walks the five-level tree (a missing path reads as
- * 0, i.e. "not in RAM"). Safe under mmvm_lock (mmvm_lock -> pgd->lock).
- * 32-bit layout: still needs -DDMA_REAL_PTE; without it every lookup fails
- * and dma_memcpy is refused instead of copying garbage.
+ * A dma_memcpy operand: a region of the caller's user space or a kernel
+ * region the caller obtained with kmalloc. Region ids are looked up in this
+ * order:
+ *   1. the user symbol table caller->mm->symrgtbl[rgid];
+ *   2. otherwise the kernel region caller->kmap_slot[rgid] -> krnl->mm.
+ * So "dma_memcpy 1 2 0 4" after "alloc 100 1" and "kmalloc 200 2" copies
+ * user region 1 into kernel region 2. The DMA is a kernel device: it may
+ * reach kernel memory, unlike the user READ/WRITE instructions.
  */
-static int dma_pte_default(struct pcb_t *caller, addr_t pgn, addr_t *pte)
+struct dma_rg {
+  struct mm_struct *mm;         /* address space whose page table maps it */
+  addr_t start;                 /* virtual, [start, end) */
+  addr_t end;
+  int kernel;                   /* 1: kernel region, 0: user region */
+};
+
+/*
+ * Page table lookup used to translate addresses: returns the PTE of page
+ * pgn in address space mm (the caller's own mm, or the shared kernel mm).
+ * It is a hook so that tests can substitute it.
+ * MM64: pte_get_entry() walks the five-level tree (a missing path reads as
+ * 0, i.e. "not in RAM"). Safe under mmvm_lock/kmm_lock (-> pgd->lock).
+ * 32-bit layout: kernel pages are read from krnl_pgd; user pages still need
+ * -DDMA_REAL_PTE, without it every user lookup fails and dma_memcpy is
+ * refused instead of copying garbage.
+ */
+static int dma_pte_default(struct pcb_t *caller, struct mm_struct *mm,
+                           addr_t pgn, addr_t *pte)
 {
-#ifdef MM64
-  if (caller == NULL || caller->mm == NULL)
+  if (caller == NULL || mm == NULL)
     return -1;
-  *pte = pte_get_entry(caller->mm, pgn, caller);
-  return 0;
-#elif defined(DMA_REAL_PTE)
-  *pte = pte_get_entry(caller->mm, pgn, caller);
+#ifdef MM64
+  *pte = pte_get_entry(mm, pgn, caller);
   return 0;
 #else
-  (void)caller;
+  if (caller->krnl != NULL && mm == caller->krnl->mm)
+  {
+    if (caller->krnl->krnl_pgd == NULL || pgn >= PAGING_MAX_PGN)
+      return -1;
+    *pte = caller->krnl->krnl_pgd[pgn];
+    return 0;
+  }
+#if defined(DMA_REAL_PTE)
+  *pte = pte_get_entry(mm, pgn, caller);
+  return 0;
+#else
   (void)pgn;
   (void)pte;
   return -1;
 #endif
+#endif
 }
 
-static int (*dma_pte_lookup)(struct pcb_t *, addr_t, addr_t *) = dma_pte_default;
+static int (*dma_pte_lookup)(struct pcb_t *, struct mm_struct *, addr_t, addr_t *) =
+    dma_pte_default;
 
 /* Replace the page table lookup (used by tests); NULL restores the default */
-void dma_set_pte_lookup(int (*fn)(struct pcb_t *, addr_t, addr_t *))
+void dma_set_pte_lookup(int (*fn)(struct pcb_t *, struct mm_struct *, addr_t, addr_t *))
 {
   dma_pte_lookup = (fn != NULL) ? fn : dma_pte_default;
 }
 
-/* Virtual address of the caller -> physical offset in RAM. mmvm_lock held. */
-static int dma_vtop(struct pcb_t *caller, addr_t va, addr_t *pa)
+/*
+ * Find region rgid of the caller (user first, then kernel; see struct
+ * dma_rg). mmvm_lock and kmm_lock held. 0, or -1 if no such region.
+ */
+static int dma_resolve_rg(struct pcb_t *caller, uint32_t rgid, struct dma_rg *out)
+{
+  struct vm_rg_struct *rg = &caller->mm->symrgtbl[rgid];
+  int kslot;
+
+  if (rg->rg_start != 0 && rg->rg_start < rg->rg_end)
+  {
+    if (rg->rg_start < USER_SPACE_START || rg->rg_end - 1 > USER_SPACE_END)
+      return -1;
+    out->mm = caller->mm;
+    out->start = rg->rg_start;
+    out->end = rg->rg_end;
+    out->kernel = 0;
+    return 0;
+  }
+
+  kslot = caller->kmap_slot[rgid];
+  if (kslot < 0 || kslot >= PAGING_MAX_SYMTBL_SZ || caller->krnl->mm == NULL)
+    return -1;
+  rg = &caller->krnl->mm->symrgtbl[kslot];
+  if (rg->rg_start == 0 || rg->rg_start >= rg->rg_end ||
+      rg->rg_start < KERNEL_SPACE_START || rg->rg_end - 1 > KERNEL_SPACE_END)
+    return -1;
+  out->mm = caller->krnl->mm;
+  out->start = rg->rg_start;
+  out->end = rg->rg_end;
+  out->kernel = 1;
+  return 0;
+}
+
+/* Virtual address va of region r -> physical offset in RAM.
+ * mmvm_lock and kmm_lock held. */
+static int dma_vtop(struct pcb_t *caller, const struct dma_rg *r, addr_t va, addr_t *pa)
 {
   addr_t pgn = va / DMA_PAGESZ;
   addr_t pte = 0;
   addr_t fpn;
   addr_t nframes;
 
-  if (dma_pte_lookup(caller, pgn, &pte) != 0)
+  if (dma_pte_lookup(caller, r->mm, pgn, &pte) != 0)
   {
     printf("libmem_dma_memcpy: page table lookup is not available\n");
     return -1;
   }
   if (!PAGING_PAGE_PRESENT(pte) || (pte & PAGING_PTE_SWAPPED_MASK))
   {
-    printf("libmem_dma_memcpy: page %llu is not in RAM\n", (unsigned long long)pgn);
+    printf("libmem_dma_memcpy: %s page %llu is not in RAM\n",
+           r->kernel ? "kernel" : "user", (unsigned long long)pgn);
     return -1;
   }
 
@@ -961,14 +1119,14 @@ static void dma_add_run(struct dma_run *runs, int *nruns, const struct dma_run *
 }
 
 /*
- * Build the list of physical runs for the copy. On failure nothing stays
- * pinned. mmvm_lock must be held (page tables and symrgtbl are protected by it).
+ * Build the list of physical runs for the copy of srg -> drg. On failure
+ * nothing stays pinned. mmvm_lock (user page tables, symrgtbl) and kmm_lock
+ * (kernel regions) must be held.
  */
-static int dma_build_runs(struct pcb_t *caller, uint32_t src, uint32_t dst,
-                          addr_t offset, addr_t size, struct dma_run *runs, int *nruns)
+static int dma_build_runs(struct pcb_t *caller, const struct dma_rg *srg,
+                          const struct dma_rg *drg, addr_t offset, addr_t size,
+                          struct dma_run *runs, int *nruns)
 {
-  struct vm_rg_struct *srg = &caller->mm->symrgtbl[src];
-  struct vm_rg_struct *drg = &caller->mm->symrgtbl[dst];
   struct dma_run cur = {0, 0, 0};
   int have = 0;
   addr_t slen, dlen, sva, dva, left;
@@ -976,13 +1134,8 @@ static int dma_build_runs(struct pcb_t *caller, uint32_t src, uint32_t dst,
 
   *nruns = 0;
 
-  if (srg->rg_end <= srg->rg_start || drg->rg_end <= drg->rg_start)
-  {
-    printf("libmem_dma_memcpy: region %u or %u is not allocated\n", src, dst);
-    return -1;
-  }
-  slen = srg->rg_end - srg->rg_start;
-  dlen = drg->rg_end - drg->rg_start;
+  slen = srg->end - srg->start;
+  dlen = drg->end - drg->start;
   if (offset > slen || size > slen - offset || offset > dlen || size > dlen - offset)
   {
     printf("libmem_dma_memcpy: offset %llu + size %llu does not fit in the regions\n",
@@ -990,8 +1143,8 @@ static int dma_build_runs(struct pcb_t *caller, uint32_t src, uint32_t dst,
     return -1;
   }
 
-  sva = srg->rg_start + offset;
-  dva = drg->rg_start + offset;
+  sva = srg->start + offset;
+  dva = drg->start + offset;
   left = size;
 
   while (left > 0)
@@ -1006,7 +1159,7 @@ static int dma_build_runs(struct pcb_t *caller, uint32_t src, uint32_t dst,
     if (seg > droom)
       seg = droom;
 
-    if (dma_vtop(caller, sva, &spa) != 0 || dma_vtop(caller, dva, &dpa) != 0)
+    if (dma_vtop(caller, srg, sva, &spa) != 0 || dma_vtop(caller, drg, dva, &dpa) != 0)
       goto fail;
 
     if (have && cur.src + cur.len == spa && cur.dst + cur.len == dpa)
@@ -1052,6 +1205,7 @@ fail:
 int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t offset, uint32_t size)
 {
   struct dma_run *runs;
+  struct dma_rg srg, drg;
   int nruns = 0;
   int i, rc;
   addr_t maxruns;
@@ -1081,15 +1235,26 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
   if (runs == NULL)
     return -1;
 
+  /* Lock order: mmvm_lock -> kmm_lock (no other path nests the two) */
   pthread_mutex_lock(&mmvm_lock);
-  rc = dma_build_runs(caller, src, dst, offset, size, runs, &nruns);
-  if (rc == 0 && src == dst)
+  pthread_mutex_lock(&kmm_lock);
+  if (dma_resolve_rg(caller, src, &srg) != 0 || dma_resolve_rg(caller, dst, &drg) != 0)
+  {
+    printf("libmem_dma_memcpy: region %u or %u is not allocated\n", src, dst);
+    rc = -1;
+  }
+  else
+  {
+    rc = dma_build_runs(caller, &srg, &drg, offset, size, runs, &nruns);
+  }
+  if (rc == 0 && srg.start == drg.start)
   {
     /* same region, same offset: nothing to move */
     for (i = 0; i < nruns; i++)
       dma_pin_run(&runs[i], -1);
     nruns = 0;
   }
+  pthread_mutex_unlock(&kmm_lock);
   pthread_mutex_unlock(&mmvm_lock);
 
   if (rc != 0)
@@ -1106,9 +1271,19 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
     if (ctx != NULL)
     {
       dma_run_frames(&runs[i], ctx);
+      ctx->proc = caller;
+      ctx->src = src;
+      ctx->dst = dst;
+      ctx->ssp = srg.kernel ? DMA_SP_KERNEL : DMA_SP_USER;
+      ctx->dsp = drg.kernel ? DMA_SP_KERNEL : DMA_SP_USER;
+      /* mark BEFORE submitting: the IRQ may be handled at once */
+      dma_rg_mark(caller, ctx->ssp, src, 0, +1);
+      dma_rg_mark(caller, ctx->dsp, dst, 1, +1);
       if (dma_submit(caller->pid, runs[i].src, runs[i].dst, runs[i].len,
                      dma_unpin_cb, ctx) == 0)
         continue;
+      dma_rg_mark(caller, ctx->ssp, src, 0, -1);
+      dma_rg_mark(caller, ctx->dsp, dst, 1, -1);
       free(ctx);
     }
 
@@ -1120,6 +1295,9 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
     return -1;
   }
 
+  printf("[DMA] PID %u queued %u bytes: %s rg%u -> %s rg%u (offset %u, %d run(s))\n",
+         caller->pid, size, srg.kernel ? "kernel" : "user", src,
+         drg.kernel ? "kernel" : "user", dst, offset, nruns);
   free(runs);
   return 0;
 }
@@ -1133,6 +1311,11 @@ int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t desti
 
   if (source >= PAGING_MAX_SYMTBL_SZ || destination >= PAGING_MAX_SYMTBL_SZ)
     return -1;
+
+  /* reads a user region, writes a kernel region */
+  if (dma_rg_busy(caller, DMA_SP_USER, source, 0) ||
+      dma_rg_busy(caller, DMA_SP_KERNEL, destination, 1))
+    return LIBMEM_DMA_BUSY;
 
   // 1. Lấy thông tin vùng nhớ Nguồn (User Space) và Đích (Kernel Space)
   struct vm_rg_struct *src_rg = get_symrg_byid(caller->mm, source);
@@ -1186,6 +1369,11 @@ int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destina
 
   if (source >= PAGING_MAX_SYMTBL_SZ || destination >= PAGING_MAX_SYMTBL_SZ)
     return -1;
+
+  /* reads a kernel region, writes a user region */
+  if (dma_rg_busy(caller, DMA_SP_KERNEL, source, 0) ||
+      dma_rg_busy(caller, DMA_SP_USER, destination, 1))
+    return LIBMEM_DMA_BUSY;
 
   // 1. Lấy thông tin vùng nhớ Nguồn (Kernel Space) và Đích (User Space)
   int src_kslot = caller->kmap_slot[source];
