@@ -57,6 +57,14 @@ void init_scheduler(void) {
 }
 
 void finish_scheduler(void) {
+	/* the queues grow on demand (queue.c): release their arrays */
+	queue_release(&ready_queue);
+	queue_release(&run_queue);
+	queue_release(&running_list);
+#ifdef MLQ_SCHED
+	for (int i = 0; i < MAX_PRIO; i++)
+		queue_release(&mlq_ready_queue[i]);
+#endif
 	pthread_mutex_destroy(&queue_lock);
 }
 

@@ -9,14 +9,38 @@ int empty(struct queue_t *q)
         return (q->size == 0);
 }
 
-void enqueue(struct queue_t *q, struct pcb_t *proc)
+int enqueue(struct queue_t *q, struct pcb_t *proc)
 {
         /* TODO: put a new process to queue [q] */
-        if (q == NULL || proc == NULL) return;
-        if (q->size >= MAX_QUEUE_SIZE) return;
+        if (q == NULL || proc == NULL) return -1;
+
+        /* Full: double the capacity instead of dropping the process */
+        if (q->size >= q->cap) {
+                int ncap = (q->cap > 0) ? q->cap * 2 : MAX_QUEUE_SIZE;
+                struct pcb_t **np = realloc(q->proc, (size_t)ncap * sizeof(*np));
+
+                if (np == NULL) {
+                        printf("[queue] ERROR: no memory to queue process %u "
+                               "(queue holds %d)\n", proc->pid, q->size);
+                        return -1;
+                }
+                q->proc = np;
+                q->cap = ncap;
+        }
 
         q->proc[q->size] = proc;
         q->size++;
+        return 0;
+}
+
+void queue_release(struct queue_t *q)
+{
+        if (q == NULL)
+                return;
+        free(q->proc);
+        q->proc = NULL;
+        q->size = 0;
+        q->cap = 0;
 }
 
 struct pcb_t *dequeue(struct queue_t *q)

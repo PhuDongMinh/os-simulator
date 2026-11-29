@@ -40,7 +40,13 @@ int _syscall(struct krnl_t *krnl, uint32_t pid, uint32_t nr, struct sc_regs* reg
 {
 	switch (nr) {
 	#include "syscalltbl.lst"
-	default: return __sys_ni_syscall(krnl, regs);
+	default:
+		/* Not in syscall.tbl: report it and fail (like Linux -ENOSYS),
+		 * instead of silently pretending it worked. */
+		printf("[SYSCALL] PID %u: system call %u is not implemented (ENOSYS)\n",
+		       pid, nr);
+		__sys_ni_syscall(krnl, regs);
+		return -1;
 	}
 };
 

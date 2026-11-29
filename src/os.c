@@ -972,6 +972,7 @@ int main(int argc, char *argv[])
 
 	/* Stop timer */
 	stop_timer();
+	finish_scheduler();     /* every queue is empty: release them */
 
 	free(cpu);
 	free(args);

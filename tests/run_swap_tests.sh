@@ -15,7 +15,7 @@ if [ "$sanitizers" != none ]; then
 fi
 inc="-iquote include -iquote src"
 
-for f in libmem mm64 mm-memphy mm-vm mm syscall sys_mem sys_listsyscall libstd; do
+for f in libmem mm64 mm-memphy mm-vm mm syscall sys_mem sys_listsyscall sys_xxxhandler libstd; do
     "$cc" $flags $inc -pthread -c "src/$f.c" -o "$build_dir/$f.o"
 done
 "$cc" $flags $inc -Wall -Wextra -Werror -pthread \

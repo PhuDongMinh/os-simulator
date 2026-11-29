@@ -333,6 +333,20 @@ int liballoc(struct pcb_t *proc, addr_t size, uint32_t reg_index)
 
 int libfree(struct pcb_t *proc, uint32_t reg_index)
 {
+  /* Same lookup rule as dma_memcpy: the user region of this id first;
+   * when there is none but a kernel region (kmalloc) has this id, free
+   * the kernel region (instead of keeping it until the process ends). */
+  if (reg_index < PAGING_MAX_SYMTBL_SZ && proc->mm != NULL &&
+      !(proc->mm->symrgtbl[reg_index].rg_start != 0 &&
+        proc->mm->symrgtbl[reg_index].rg_start < proc->mm->symrgtbl[reg_index].rg_end) &&
+      proc->kmap_slot[reg_index] != -1)
+  {
+    /* the DMA may still read or write that kernel region */
+    if (dma_rg_busy(proc, DMA_SP_KERNEL, reg_index, 1))
+      return LIBMEM_DMA_BUSY;
+    return (libkmem_free(proc, reg_index) == 0) ? 0 : -1;
+  }
+
   /* the freed range could be reallocated while the DMA still uses it */
   if (dma_rg_busy(proc, DMA_SP_USER, reg_index, 1))
     return LIBMEM_DMA_BUSY;
