@@ -522,6 +522,9 @@ static void proc_cleanup(struct pcb_t *proc, int cpu_id, int dma_failed)
 	}
 	pthread_mutex_unlock((pthread_mutex_t *)proc->krnl->registry_lock);
 #ifdef MM_PAGING
+	/* Memory statistics of the process, while its page table exists */
+	print_proc_mem_stats(proc);
+
 	/* 2. Kernel regions owned by the process */
 	for (int k = 0; k < PAGING_MAX_SYMTBL_SZ; k++) {
 		if (proc->kmap_slot[k] != -1)
@@ -961,6 +964,10 @@ int main(int argc, char *argv[])
 	dma_service_stop();
 #ifdef USE_DMA
 	memory_bank_cleanup();
+#endif
+#ifdef MM_PAGING
+	/* every process has ended: totals, swap traffic, kernel page table */
+	print_mem_stats_summary(&os);
 #endif
 
 	/* Stop timer */

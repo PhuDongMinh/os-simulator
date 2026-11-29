@@ -159,6 +159,19 @@ struct pcb_t
 	 * protected by dma_busy_lock (libmem.c). */
 	int dma_rd_busy[2][PAGING_MAX_SYMTBL_SZ];
 	int dma_wr_busy[2][PAGING_MAX_SYMTBL_SZ];
+
+	/* Memory statistics of the process (spec 3.2), printed when it ends
+	 * (libmem.c: print_proc_mem_stats). Only the process's own
+	 * instructions update them, so no lock is needed. */
+	struct proc_mstat {
+		unsigned long user_reads;   /* bytes read from user regions */
+		unsigned long user_writes;  /* bytes written to user regions */
+		unsigned long kern_reads;   /* bytes read from kernel regions */
+		unsigned long kern_writes;  /* bytes written to kernel regions */
+		unsigned long page_faults;  /* accesses to a page in swap (swap-in) */
+		unsigned long dma_bytes;    /* bytes copied by the DMA for it */
+		unsigned long dma_runs;     /* DMA transfers (runs) queued */
+	} mstat;
 };
 
 /* Kernel structure */

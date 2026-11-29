@@ -27,6 +27,12 @@ struct pt_pgd {
     * A zeroed allocation alone does not initialize a pthread mutex. */
    pthread_mutex_t lock;
    struct pt_p4d *child[PAGING64_PT_ENTRIES];
+
+   /* Access statistics of this tree (protected by lock), read by
+    * mm64_pt_get_stats(): walks = pt_walk_locked() calls, level_reads =
+    * table entries read by them (5 for a complete walk, no TLB). */
+   unsigned long st_walks;
+   unsigned long st_level_reads;
 };
 #endif
 

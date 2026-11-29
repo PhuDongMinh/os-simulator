@@ -47,6 +47,12 @@ int libmem_dma_memcpy(struct pcb_t*, uint32_t, uint32_t, uint32_t, uint32_t);
 
 int __kfree(struct pcb_t *caller, int vmaid, int rgid);
 
+/* Memory statistics (spec 3.2): accesses, page-table walks and storage.
+ * print_proc_mem_stats: one process that ended (before its mm is freed);
+ * print_mem_stats_summary: totals of the run, swap traffic, kernel table. */
+void print_proc_mem_stats(struct pcb_t *proc);
+void print_mem_stats_summary(struct krnl_t *krnl);
+
 #ifdef __cplusplus
 }
 #endif

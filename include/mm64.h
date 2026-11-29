@@ -183,6 +183,25 @@ int pte_set_swap_mm(struct mm_struct *mm, addr_t pgn, int swptyp, addr_t swpoff)
 /* Remove every node of @mm from the global FIFO @fifo and free them. */
 void mm64_fifo_drop(struct pgn_t **fifo, struct mm_struct *mm);
 
+/*
+ * Statistics of one five-level page table (spec 3.2: number of memory
+ * accesses and size of the multi-level paging storage).
+ */
+struct mm64_pt_stats {
+	unsigned long walks;          /* page-table walks (translation / PTE update) */
+	unsigned long level_reads;    /* table entries read: 5 per complete walk */
+	unsigned long tables[5];      /* tables per level: PGD, P4D, PUD, PMD, PT */
+	unsigned long table_bytes;    /* host memory used by those tables */
+	unsigned long ptes_present;   /* pages in RAM */
+	unsigned long ptes_swapped;   /* pages in swap */
+	unsigned long long span_pages;/* pages from the lowest to the highest used */
+};
+int mm64_pt_get_stats(struct mm_struct *mm, struct mm64_pt_stats *st);
+
+/* Swap traffic of all processes: count one page out (out = 1) or in */
+void mm64_stat_swap(int out);
+void mm64_swap_counts(unsigned long *outs, unsigned long *ins);
+
 #ifdef __cplusplus
 }
 #endif

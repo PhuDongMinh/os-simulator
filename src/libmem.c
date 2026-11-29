@@ -437,6 +437,7 @@ int pg_getpage(struct mm_struct *mm, addr_t pgn, int *fpn, struct pcb_t *caller)
     struct pgn_t *vic = *link;
     *link = vic->pg_next;
     pte_set_swap_mm(vic->owner, vic->pgn, (int)krnl->active_mswp_id, swpfpn);
+    mm64_stat_swap(1);
     free(vic);
     tgtfpn = vicfpn;
   }
@@ -449,6 +450,8 @@ int pg_getpage(struct mm_struct *mm, addr_t pgn, int *fpn, struct pcb_t *caller)
     return -1;
   }
   MEMPHY_put_freefp(src, srcoff);               /* swap slot is free again */
+  mm64_stat_swap(0);
+  caller->mstat.page_faults++;
   if (enlist_pgn_node(&krnl->fifo_pgn, pgn) == 0)
     krnl->fifo_pgn->owner = mm;
   else
@@ -497,6 +500,7 @@ int pg_getval(struct mm_struct *mm, addr_t addr, BYTE *data, struct pcb_t *calle
   if (_syscall(caller->krnl, caller->pid, 17, &regs) != 0)
     return -1;
   *data = (BYTE)regs.a3;
+  caller->mstat.user_reads++;
 
   return 0;
 }
@@ -533,6 +537,7 @@ int pg_setval(struct mm_struct *mm, addr_t addr, BYTE value, struct pcb_t *calle
   regs.a3 = value;
   if (_syscall(caller->krnl, caller->pid, 17, &regs) != 0)
     return -1;
+  caller->mstat.user_writes++;
 
   return 0;
 }
@@ -1384,6 +1389,8 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
     return -1;
   }
 
+  caller->mstat.dma_bytes += size;
+  caller->mstat.dma_runs += (unsigned long)nruns;
   printf("[DMA] PID %u queued %u bytes: %s rg%u -> %s rg%u (offset %u, %d run(s))\n",
          caller->pid, size, srg.kernel ? "kernel" : "user", src,
          drg.kernel ? "kernel" : "user", dst, offset, nruns);
@@ -1615,6 +1622,8 @@ int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, 
   // 4. Truy xuat vao RAM vat ly
   addr_t phyaddr = (fpn * OS_PAGESZ) + off;
   int ret = MEMPHY_read(caller->krnl->mram, phyaddr, data);
+  if (ret == 0)
+    caller->mstat.kern_reads++;
 
   pthread_mutex_unlock(&kmm_lock);
   return ret;
@@ -1683,6 +1692,8 @@ int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset,
 
   addr_t phyaddr = (fpn * OS_PAGESZ) + off;
   int ret = MEMPHY_write(caller->krnl->mram, phyaddr, value);
+  if (ret == 0)
+    caller->mstat.kern_writes++;
 
   pthread_mutex_unlock(&kmm_lock);
   return ret;
@@ -1985,3 +1996,143 @@ int get_free_vmrg_area(struct pcb_t *caller, int vmaid, addr_t size, struct vm_r
 }
 
 // #endif
+
+/* ------------------------------------------------------------------------
+ * Memory statistics (spec 3.2: number of memory accesses and size of the
+ * multi-level paging storage)
+ *
+ * Per process, printed when it ends (print_proc_mem_stats, from os.c):
+ *   - data accesses: bytes read/written in user and kernel regions, page
+ *     faults (swap-in), DMA traffic (pcb_t.mstat);
+ *   - translation cost: page-table walks and table entries read (5 per
+ *     complete walk: there is no TLB) (mm64_pt_get_stats);
+ *   - page-table storage: tables per level and their bytes, compared with
+ *     a flat one-level table.
+ * For the whole run (print_mem_stats_summary, at shutdown): the totals,
+ * the swap traffic and the shared kernel page table.
+ * ------------------------------------------------------------------------ */
+static pthread_mutex_t mstat_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct proc_mstat mstat_total;
+static int mstat_nproc;
+#ifdef MM64
+static struct mm64_pt_stats pt_total;   /* user page tables, summed */
+
+/* "<n> B (<x> KiB/MiB/...)" */
+static const char *mstat_bytes(unsigned long long b, char *buf, size_t n)
+{
+  static const char *unit[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
+  double v = (double)b;
+  int u = 0;
+
+  while (v >= 1024.0 && u < 5) {
+    v /= 1024.0;
+    u++;
+  }
+  if (u == 0)
+    snprintf(buf, n, "%llu B", b);
+  else
+    snprintf(buf, n, "%llu B (%.1f %s)", b, v, unit[u]);
+  return buf;
+}
+
+static void mstat_print_pt(const char *who, const struct mm64_pt_stats *st)
+{
+  char b1[64], b2[64], b3[64];
+  unsigned long ntables = st->tables[0] + st->tables[1] + st->tables[2] +
+                          st->tables[3] + st->tables[4];
+  /* a flat table has one PTE per page of the 57-bit space: 2^45 PTEs */
+  unsigned long long flat_all = (1ULL << (PAGING64_CPU_BUS_WIDTH - PAGING64_ADDR_PT_SHIFT)) *
+                                sizeof(mm_pte_t);
+  unsigned long long flat_span = st->span_pages * sizeof(mm_pte_t);
+
+  printf("[STAT] %s translation: %lu page-table walk(s), %lu table read(s)",
+         who, st->walks, st->level_reads);
+  if (st->walks > 0)
+    printf(" (%.2f per walk, 5 levels, no TLB)", (double)st->level_reads / st->walks);
+  printf("\n");
+  printf("[STAT] %s page table: PGD %lu + P4D %lu + PUD %lu + PMD %lu + PT %lu = %lu table(s), %s;"
+         " %lu page(s) in RAM, %lu in swap\n",
+         who, st->tables[0], st->tables[1], st->tables[2], st->tables[3],
+         st->tables[4], ntables, mstat_bytes(st->table_bytes, b1, sizeof(b1)),
+         st->ptes_present, st->ptes_swapped);
+  printf("[STAT] %s flat 1-level table instead: whole 57-bit space %s;"
+         " only the used span (%llu page(s)) %s\n",
+         who, mstat_bytes(flat_all, b2, sizeof(b2)), st->span_pages,
+         mstat_bytes(flat_span, b3, sizeof(b3)));
+}
+#endif
+
+static void mstat_print_access(const char *who, const struct proc_mstat *m)
+{
+  printf("[STAT] %s accesses: user R/W %lu/%lu B, kernel R/W %lu/%lu B,"
+         " page faults %lu, DMA %lu B in %lu run(s)\n",
+         who, m->user_reads, m->user_writes, m->kern_reads, m->kern_writes,
+         m->page_faults, m->dma_bytes, m->dma_runs);
+}
+
+/* Print the statistics of a process that ended (its mm must still exist)
+ * and add them to the totals. */
+void print_proc_mem_stats(struct pcb_t *proc)
+{
+  char who[32];
+
+  if (proc == NULL)
+    return;
+  snprintf(who, sizeof(who), "PID %u", proc->pid);
+
+  pthread_mutex_lock(&mstat_lock);
+  mstat_print_access(who, &proc->mstat);
+#ifdef MM64
+  struct mm64_pt_stats st;
+  if (proc->mm != NULL && mm64_pt_get_stats(proc->mm, &st) == 0) {
+    mstat_print_pt(who, &st);
+    pt_total.walks += st.walks;
+    pt_total.level_reads += st.level_reads;
+    for (int i = 0; i < 5; i++)
+      pt_total.tables[i] += st.tables[i];
+    pt_total.table_bytes += st.table_bytes;
+    pt_total.ptes_present += st.ptes_present;
+    pt_total.ptes_swapped += st.ptes_swapped;
+    pt_total.span_pages += st.span_pages;
+  }
+#endif
+  mstat_total.user_reads += proc->mstat.user_reads;
+  mstat_total.user_writes += proc->mstat.user_writes;
+  mstat_total.kern_reads += proc->mstat.kern_reads;
+  mstat_total.kern_writes += proc->mstat.kern_writes;
+  mstat_total.page_faults += proc->mstat.page_faults;
+  mstat_total.dma_bytes += proc->mstat.dma_bytes;
+  mstat_total.dma_runs += proc->mstat.dma_runs;
+  mstat_nproc++;
+  pthread_mutex_unlock(&mstat_lock);
+}
+
+/* Print the totals of the run, the swap traffic and the kernel page table */
+void print_mem_stats_summary(struct krnl_t *krnl)
+{
+  pthread_mutex_lock(&mstat_lock);
+  printf("[STAT] ===== Memory statistics of the run: %d process(es) =====\n",
+         mstat_nproc);
+  mstat_print_access("TOTAL", &mstat_total);
+#ifdef MM64
+  char b[64];
+  unsigned long outs, ins;
+  unsigned long ntables = pt_total.tables[0] + pt_total.tables[1] +
+                          pt_total.tables[2] + pt_total.tables[3] + pt_total.tables[4];
+
+  printf("[STAT] TOTAL user page tables (at exit): %lu walk(s), %lu table read(s),"
+         " %lu table(s), %s\n",
+         pt_total.walks, pt_total.level_reads, ntables,
+         mstat_bytes(pt_total.table_bytes, b, sizeof(b)));
+  mm64_swap_counts(&outs, &ins);
+  printf("[STAT] swap traffic: %lu page(s) out to swap, %lu page(s) back in\n",
+         outs, ins);
+
+  struct mm64_pt_stats kst;
+  if (krnl != NULL && krnl->mm != NULL && mm64_pt_get_stats(krnl->mm, &kst) == 0)
+    mstat_print_pt("KERNEL (shared)", &kst);
+#else
+  (void)krnl;
+#endif
+  pthread_mutex_unlock(&mstat_lock);
+}

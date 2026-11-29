@@ -100,14 +100,23 @@ static mm_pte_t *pt_walk_locked(struct pt_pgd *root, addr_t pgn, int create)
   addr_t pgd, p4d, pud, pmd, pt;
   get_pd_from_pagenum(pgn, &pgd, &p4d, &pud, &pmd, &pt);
 
+  /* Statistics: one walk; each level read is one memory access (the walk
+   * stops early when a table is missing and must not be created). */
+  root->st_walks++;
+
+  root->st_level_reads++;                         /* PGD entry */
   struct pt_p4d **p4d_slot = &root->child[pgd];
   PT_DESCEND(p4d_slot, create);
+  root->st_level_reads++;                         /* P4D entry */
   struct pt_pud **pud_slot = &(*p4d_slot)->child[p4d];
   PT_DESCEND(pud_slot, create);
+  root->st_level_reads++;                         /* PUD entry */
   struct pt_pmd **pmd_slot = &(*pud_slot)->child[pud];
   PT_DESCEND(pmd_slot, create);
+  root->st_level_reads++;                         /* PMD entry */
   struct pt_leaf **leaf_slot = &(*pmd_slot)->child[pmd];
   PT_DESCEND(leaf_slot, create);
+  root->st_level_reads++;                         /* PT entry (PTE) */
 
   return &(*leaf_slot)->entry[pt];
 }
@@ -138,6 +147,94 @@ int mm64_pgd_create(struct mm_struct *mm)
   mm->pud = NULL;
   mm->pmd = NULL;
   mm->pt = NULL;
+  return 0;
+}
+
+/* ---------------------------- Statistics ---------------------------- */
+
+/* Swap traffic of every process (pages copied RAM->swap / swap->RAM) */
+static unsigned long mm64_swapouts;
+static unsigned long mm64_swapins;
+
+void mm64_stat_swap(int out)
+{
+  __atomic_fetch_add(out ? &mm64_swapouts : &mm64_swapins, 1UL, __ATOMIC_RELAXED);
+}
+
+void mm64_swap_counts(unsigned long *outs, unsigned long *ins)
+{
+  *outs = __atomic_load_n(&mm64_swapouts, __ATOMIC_RELAXED);
+  *ins = __atomic_load_n(&mm64_swapins, __ATOMIC_RELAXED);
+}
+
+/*
+ * mm64_pt_get_stats - statistics of @mm's five-level page table
+ * Access counters come from pt_walk_locked(); tables and PTEs are counted
+ * by walking the tree (only the tables that exist: demand allocation).
+ * Return 0, or -1 if @mm has no root or @st is NULL.
+ */
+int mm64_pt_get_stats(struct mm_struct *mm, struct mm64_pt_stats *st)
+{
+  if (mm == NULL || mm->pgd == NULL || st == NULL)
+    return -1;
+
+  const unsigned int sh = PAGING64_PT_INDEX_BITS;
+  struct pt_pgd *root = mm->pgd;
+  addr_t lo = 0, hi = 0;
+  int have = 0;
+
+  memset(st, 0, sizeof(*st));
+  pthread_mutex_lock(&root->lock);
+  st->walks = root->st_walks;
+  st->level_reads = root->st_level_reads;
+  st->tables[0] = 1;
+  st->table_bytes = sizeof(*root);
+  for (addr_t i5 = 0; i5 < PAGING64_PT_ENTRIES; ++i5) {
+    struct pt_p4d *p4d = root->child[i5];
+    if (p4d == NULL)
+      continue;
+    st->tables[1]++;
+    st->table_bytes += sizeof(*p4d);
+    addr_t high = (i5 >= PAGING64_PT_ENTRIES / 2)
+                      ? (PT_PGN_HIGH_KERNEL << PT_PGN_SIGN_BIT) : 0;
+    for (addr_t i4 = 0; i4 < PAGING64_PT_ENTRIES; ++i4) {
+      struct pt_pud *pud = p4d->child[i4];
+      if (pud == NULL)
+        continue;
+      st->tables[2]++;
+      st->table_bytes += sizeof(*pud);
+      for (addr_t i3 = 0; i3 < PAGING64_PT_ENTRIES; ++i3) {
+        struct pt_pmd *pmd = pud->child[i3];
+        if (pmd == NULL)
+          continue;
+        st->tables[3]++;
+        st->table_bytes += sizeof(*pmd);
+        for (addr_t i2 = 0; i2 < PAGING64_PT_ENTRIES; ++i2) {
+          struct pt_leaf *leaf = pmd->child[i2];
+          if (leaf == NULL)
+            continue;
+          st->tables[4]++;
+          st->table_bytes += sizeof(*leaf);
+          for (addr_t i1 = 0; i1 < PAGING64_PT_ENTRIES; ++i1) {
+            addr_t pte = leaf->entry[i1];
+            if (pte == 0)
+              continue;
+            if (pte & PAGING_PTE_SWAPPED_MASK)
+              st->ptes_swapped++;
+            else if (PAGING_PAGE_PRESENT(pte))
+              st->ptes_present++;
+            addr_t pgn = high | (i5 << (4 * sh)) | (i4 << (3 * sh)) |
+                         (i3 << (2 * sh)) | (i2 << sh) | i1;
+            if (!have || pgn < lo) lo = pgn;
+            if (!have || pgn > hi) hi = pgn;
+            have = 1;
+          }
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&root->lock);
+  st->span_pages = have ? (unsigned long long)(hi - lo) + 1 : 0;
   return 0;
 }
 
@@ -734,6 +831,7 @@ addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_st
     evicts = ev->next;
     pte_set_swap_mm(ev->victim->owner, ev->victim->pgn,
                     (int)caller->krnl->active_mswp_id, ev->swpfpn);
+    mm64_stat_swap(1);
     free(ev->victim);
     free(ev);
   }
