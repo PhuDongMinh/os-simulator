@@ -74,7 +74,6 @@ int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *allo
   pthread_mutex_lock(&mmvm_lock);
   struct vm_rg_struct rgnode;
   struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
-  int inc_sz=0;
 
   if (get_free_vmrg_area(caller, vmaid, size, &rgnode) == 0)
   {
@@ -87,19 +86,7 @@ int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *allo
     return 0;
   }
 
-  /* TODO get_free_vmrg_area FAILED handle the region management (Fig.6)*/
-
-  /*Attempt to increate limit to get space */
-#ifdef MM64
-  inc_sz = (uint32_t)(size/(int)PAGING64_PAGESZ);
-  inc_sz = inc_sz + 1;
-#else
-  inc_sz = PAGING_PAGE_ALIGNSZ(size);
-#endif
-  int old_sbrk;
-  inc_sz = inc_sz + 1;
-
-  old_sbrk = cur_vma->sbrk;
+  addr_t old_sbrk = cur_vma->sbrk;
 
   /* TODO INCREASE THE LIMIT
    * SYSCALL 1 sys_memmap
@@ -111,9 +98,30 @@ int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *allo
   regs.a3 = PAGING64_PAGE_ALIGNSZ(size);
 #else
   regs.a3 = PAGING_PAGE_ALIGNSZ(size);
-#endif  
-  _syscall(caller->krnl, caller->pid, 17, &regs); /* SYSCALL 17 sys_memmap */
-  /*Successful increase limit */
+#endif
+  struct vm_rg_struct *remainder = NULL;
+  if (regs.a3 > size) {
+    remainder = malloc(sizeof(*remainder));
+    if (remainder == NULL) {
+      pthread_mutex_unlock(&mmvm_lock);
+      return -1;
+    }
+  }
+
+  if (_syscall(caller->krnl, caller->pid, 17, &regs) != 0) {
+    free(remainder);
+    pthread_mutex_unlock(&mmvm_lock);
+    return -1;
+  }
+
+  if (remainder != NULL) {
+    *remainder = (struct vm_rg_struct){
+      .vmaid = vmaid,
+      .rg_start = old_sbrk + size,
+      .rg_end = cur_vma->sbrk,
+    };
+    enlist_vm_rg_node(&cur_vma->vm_freerg_list, remainder);
+  }
   caller->mm->symrgtbl[rgid].rg_start = old_sbrk;
   caller->mm->symrgtbl[rgid].rg_end = old_sbrk + size;
 
