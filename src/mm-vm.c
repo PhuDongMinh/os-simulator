@@ -173,7 +173,7 @@ int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz)
     /* Map additional pages to RAM */
     if (incnumpage > 0)
     {
-        struct vm_rg_struct *newrg;
+        struct vm_rg_struct *newrg = NULL;
 
         if (vm_map_ram(caller,
                        cur_vma->vm_start,
