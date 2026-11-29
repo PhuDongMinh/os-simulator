@@ -17,7 +17,6 @@ static uint64_t _time;
 static int timer_started = 0;
 static int timer_stop = 0;
 
-printf("Time slot %3lu\n", current_time());
 
 static void * timer_routine(void * args) {
 	/* Slot 0 header: printed before any device can run (the loader and
