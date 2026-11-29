@@ -149,5 +149,30 @@ switch (ins.opcode)
 	default:
 		stat = 1;
 	}
+
+#ifdef MM_PAGING
+    if (ins.opcode == ALLOC || ins.opcode == FREE) {
+    struct vm_area_struct *vma = proc->mm->mmap;
+    unsigned int rgid = ins.opcode == ALLOC ? ins.arg_1 : ins.arg_0;
+    struct vm_rg_struct *rg = &proc->mm->symrgtbl[rgid];
+
+    printf("[MEM] PID=%u pc=%u %s rgid=%u rc=%d"
+           " region=[" FORMAT_ADDR ", " FORMAT_ADDR ")"
+           " sbrk=" FORMAT_ADDR " vm_end=" FORMAT_ADDR "\n",
+           proc->pid, proc->pc - 1,
+           ins.opcode == ALLOC ? "alloc" : "free", rgid, stat,
+           rg->rg_start, rg->rg_end, vma->sbrk, vma->vm_end);
+
+    printf("      free list:");
+    for (struct vm_rg_struct *node = vma->vm_freerg_list;
+         node != NULL; node = node->rg_next) {
+        if (node->rg_start < node->rg_end) {
+            printf(" [" FORMAT_ADDR ", " FORMAT_ADDR ")",
+                   node->rg_start, node->rg_end);
+        }
+    }
+    putchar('\n');
+}
+#endif
 	return stat;
 }

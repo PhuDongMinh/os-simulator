@@ -1041,8 +1041,8 @@ int print_pgtbl(struct pcb_t *caller, addr_t start, addr_t end)
 done:
   pthread_mutex_unlock(&root->lock);
 
-  printf(" PDG=%16p P4D=%16p PUD=%16p PMD=%16pPT=%16p\n",
-         (void *)root, p4d_n, pud_n, pmd_n, pt_n);
+  printf(" PID=%u PDG=%16p P4D=%16p PUD=%16p PMD=%16p PT=%16p\n",
+         caller->pid, (void *)root, p4d_n, pud_n, pmd_n, pt_n);
   return 0;
 }
 
