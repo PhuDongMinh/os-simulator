@@ -162,6 +162,12 @@ int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz)
 
     if (new_end < old_end) new_end = old_end;
 
+    /* A zone never grows into the next one (macOS-style layout, mm64.h):
+     * the last mapped address must stay <= vm_limit, without wrap. */
+    if (new_sbrk < old_sbrk || new_end < new_sbrk ||
+        new_end - 1 > cur_vma->vm_limit)
+        return -1;
+
     addr_t inc_amt = new_end - old_end;
     addr_t incnumpage = inc_amt / PAGING64_PAGESZ;
 

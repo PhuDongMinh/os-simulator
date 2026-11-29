@@ -753,6 +753,45 @@ addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_st
  * failure no PTE, frame, swap slot or FIFO entry has changed.
  * Return 0 or (addr_t)-1.
  */
+/*
+ * LARGE zone: try to take @n PHYSICALLY CONTIGUOUS free RAM frames, so that
+ * a DMA copy of the region needs one transfer instead of one per page.
+ * Only free frames are used (no eviction). Fills *frm_lst in frame order.
+ * Return 0, or -1 (nothing taken) when no such run exists.
+ */
+static int alloc_pages_contig(struct pcb_t *caller, int n,
+                              struct framephy_struct **frm_lst)
+{
+  struct memphy_struct *ram = caller->krnl->mram;
+  struct framephy_struct **tail = frm_lst;
+  addr_t first;
+
+  *frm_lst = NULL;
+  if (n < 2 || MEMPHY_get_freefp_range(ram, n, &first) != 0)
+    return -1;
+
+  for (int i = 0; i < n; i++) {
+    struct framephy_struct *fr = malloc(sizeof(*fr));
+    if (fr == NULL) {
+      /* give everything back: the run and the nodes built so far */
+      while (*frm_lst != NULL) {
+        struct framephy_struct *next = (*frm_lst)->fp_next;
+        free(*frm_lst);
+        *frm_lst = next;
+      }
+      for (int j = 0; j < n; j++)
+        MEMPHY_put_freefp(ram, first + (addr_t)j);
+      return -1;
+    }
+    fr->fpn = first + (addr_t)i;
+    fr->owner = caller->mm;
+    fr->fp_next = NULL;
+    *tail = fr;
+    tail = &fr->fp_next;
+  }
+  return 0;
+}
+
 addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
 {
   struct framephy_struct *frm_lst = NULL;
@@ -771,8 +810,11 @@ addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapst
 
   /* 2. Frames (may evict to swap; changes nothing on failure).
    * The original template warns about endless swapping when RAM is far too
-   * small: here a request that cannot be met simply fails. */
-  if (alloc_pages_range(caller, incpgnum, &frm_lst) != 0) {
+   * small: here a request that cannot be met simply fails.
+   * LARGE zone: physically contiguous frames first (DMA friendly). */
+  int large = mapstart >= PAGING64_LARGE_START && mapstart <= PAGING64_LARGE_LIMIT;
+  if ((!large || alloc_pages_contig(caller, incpgnum, &frm_lst) != 0) &&
+      alloc_pages_range(caller, incpgnum, &frm_lst) != 0) {
     free_pgn_list(pending);
     return (addr_t)-1;
   }
@@ -816,27 +858,56 @@ int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
   return 0;
 }
 
+/* Build an empty vm area [base, base) that may grow up to @limit, with a
+ * free list holding one empty region of vmaid @id.  NULL on failure. */
+static struct vm_area_struct *new_vma(struct mm_struct *mm, int id,
+                                      addr_t base, addr_t limit)
+{
+  struct vm_area_struct *vma = calloc(1, sizeof(*vma));
+  struct vm_rg_struct *first_rg = init_vm_rg(base, base);
+  if (vma == NULL || first_rg == NULL) {
+    free(vma);
+    free(first_rg);
+    return NULL;
+  }
+  first_rg->vmaid = id;
+
+  vma->vm_id = id;
+  vma->vm_start = base;
+  vma->vm_end = base;
+  vma->sbrk = base;
+  vma->vm_limit = limit;    /* last address the area may grow to */
+  vma->vm_freerg_list = NULL;
+  enlist_vm_rg_node(&vma->vm_freerg_list, first_rg);
+  vma->vm_next = NULL;
+  vma->vm_mm = mm;          /* point vma owner backward */
+  return vma;
+}
+
 /*
- * init_mm - initialize an empty address space (Stage 2)
+ * init_mm - initialize an empty address space (Stage 2 + macOS layout)
  * @mm:     address space to initialize; its previous content is discarded
  *          (it must not own a page table yet)
  * @caller: owning process, or NULL for the shared kernel address space
- *          (os.c: init_mm(os.mm, NULL)).  Only used to pick the default
- *          base of vma0; init_mm never dereferences it.
+ *          (os.c: init_mm(os.mm, NULL)).  Only used to pick the layout;
+ *          init_mm never dereferences it.
  *
  * Result on success (return 0):
  *   mm->pgd            empty five-level root (mm64_pgd_create)
- *   mm->mmap           vma0: vm_id 0, vm_start = vm_end = sbrk = base,
- *                      vm_limit = PAGING64_USER_END (user) or
- *                      PAGING64_KERNEL_END (kernel),
- *                      vm_mm = mm, vm_next = NULL, free list holding one
- *                      empty region [base, base)
+ *   mm->mmap           user (caller != NULL): the three malloc zones of
+ *                      the macOS-style layout (mm64.h), in vm_id order:
+ *                        vma 0 SMALL  [PAGING64_SMALL_START,  MEDIUM_START)
+ *                        vma 1 MEDIUM [PAGING64_MEDIUM_START, LARGE_START)
+ *                        vma 2 LARGE  [PAGING64_LARGE_START,  LARGE_LIMIT]
+ *                      kernel (caller == NULL): one vma 0 at
+ *                      PAGING64_KERNEL_VMA0_START up to PAGING64_KERNEL_END.
+ *                      Each area: vm_start = vm_end = sbrk = its base,
+ *                      vm_limit = last address of the zone, vm_mm = mm,
+ *                      free list holding one empty region [base, base).
  *   mm->symrgtbl       all regions zero (unallocated)
  *   mm->fifo_pgn       NULL, mm->kcpooltbl NULL
  *   mm->p4d/pud/pmd/pt NULL (legacy placeholders)
- *   base = PAGING64_USER_VMA0_START   when caller != NULL
- *          PAGING64_KERNEL_VMA0_START when caller == NULL
- * vma0 is grown later by Module 2 (inc_vma_limit -> vm_map_ram).
+ * The areas are grown later by Module 2 (inc_vma_limit -> vm_map_ram).
  *
  * On failure (return -1) nothing is leaked and @mm holds no root.
  */
@@ -849,31 +920,34 @@ int init_mm(struct mm_struct *mm, struct pcb_t *caller)
   if (mm64_pgd_create(mm) != 0)
     return -1;
 
-  addr_t base = (caller != NULL) ? PAGING64_USER_VMA0_START
-                                 : PAGING64_KERNEL_VMA0_START;
+  static const struct { addr_t base, limit; } user_zones[PAGING64_NR_ZONES] = {
+    { PAGING64_SMALL_START,  PAGING64_MEDIUM_START - 1 },
+    { PAGING64_MEDIUM_START, PAGING64_LARGE_START - 1 },
+    { PAGING64_LARGE_START,  PAGING64_LARGE_LIMIT },
+  };
+  struct vm_area_struct **tail = &mm->mmap;
+  int nzones = (caller != NULL) ? PAGING64_NR_ZONES : 1;
 
-  struct vm_area_struct *vma0 = calloc(1, sizeof(*vma0));
-  struct vm_rg_struct *first_rg = init_vm_rg(base, base);
-  if (vma0 == NULL || first_rg == NULL) {
-    free(vma0);
-    free(first_rg);
-    mm64_pgd_destroy(mm);
-    return -1;
+  for (int id = 0; id < nzones; id++) {
+    addr_t base = (caller != NULL) ? user_zones[id].base
+                                   : PAGING64_KERNEL_VMA0_START;
+    addr_t limit = (caller != NULL) ? user_zones[id].limit
+                                    : PAGING64_KERNEL_END;
+    struct vm_area_struct *vma = new_vma(mm, id, base, limit);
+    if (vma == NULL) {
+      /* undo the areas already built */
+      while (mm->mmap != NULL) {
+        struct vm_area_struct *next = mm->mmap->vm_next;
+        free(mm->mmap->vm_freerg_list);
+        free(mm->mmap);
+        mm->mmap = next;
+      }
+      mm64_pgd_destroy(mm);
+      return -1;
+    }
+    *tail = vma;
+    tail = &vma->vm_next;
   }
-
-  /* By default the owner comes with at least one vma */
-  vma0->vm_id = 0;
-  vma0->vm_start = base;
-  vma0->vm_end = base;
-  vma0->sbrk = base;
-  /* Last address the area may grow to: the end of its half */
-  vma0->vm_limit = (caller != NULL) ? PAGING64_USER_END : PAGING64_KERNEL_END;
-  vma0->vm_freerg_list = NULL;
-  enlist_vm_rg_node(&vma0->vm_freerg_list, first_rg);
-  vma0->vm_next = NULL;
-  vma0->vm_mm = mm;         /* point vma owner backward */
-
-  mm->mmap = vma0;
   /* symrgtbl, fifo_pgn and kcpooltbl are zero/NULL from the memset */
   return 0;
 }

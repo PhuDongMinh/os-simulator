@@ -470,19 +470,40 @@ static void mm_teardown(struct mm_struct *mm)
    mm64_pgd_destroy(mm);
 }
 
-static void check_fresh_mm(struct mm_struct *mm, addr_t base)
+/* One empty area of id @id: [base, base), may grow up to @limit */
+static void check_fresh_vma(struct mm_struct *mm, struct vm_area_struct *vma,
+                            int id, addr_t base, addr_t limit)
+{
+   assert(vma != NULL && vma->vm_mm == mm);
+   assert(vma->vm_id == (unsigned long)id);
+   assert(vma->vm_start == base && vma->vm_end == base && vma->sbrk == base);
+   assert(vma->vm_limit == limit);
+   struct vm_rg_struct *rg = vma->vm_freerg_list;
+   assert(rg != NULL && rg->rg_next == NULL && rg->vmaid == id);
+   assert(rg->rg_start == base && rg->rg_end == base);
+}
+
+/* user: the three zones of the macOS-style layout; kernel: one area */
+static void check_fresh_mm(struct mm_struct *mm, int user)
 {
    assert(mm->pgd != NULL);
    assert(!mm->p4d && !mm->pud && !mm->pmd && !mm->pt);
    for (unsigned int i = 0; i < PAGING64_PT_ENTRIES; ++i) assert(mm->pgd->child[i] == NULL);
 
-   struct vm_area_struct *vma0 = mm->mmap;
-   assert(vma0 != NULL && vma0->vm_next == NULL && vma0->vm_mm == mm);
-   assert(vma0->vm_id == 0);
-   assert(vma0->vm_start == base && vma0->vm_end == base && vma0->sbrk == base);
-   struct vm_rg_struct *rg = vma0->vm_freerg_list;
-   assert(rg != NULL && rg->rg_next == NULL && rg->vmaid == 0);
-   assert(rg->rg_start == base && rg->rg_end == base);
+   struct vm_area_struct *v = mm->mmap;
+   if (user) {
+      check_fresh_vma(mm, v, PAGING64_ZONE_SMALL, PAGING64_SMALL_START,
+                      PAGING64_MEDIUM_START - 1);
+      v = v->vm_next;
+      check_fresh_vma(mm, v, PAGING64_ZONE_MEDIUM, PAGING64_MEDIUM_START,
+                      PAGING64_LARGE_START - 1);
+      v = v->vm_next;
+      check_fresh_vma(mm, v, PAGING64_ZONE_LARGE, PAGING64_LARGE_START,
+                      PAGING64_LARGE_LIMIT);
+   } else {
+      check_fresh_vma(mm, v, 0, PAGING64_KERNEL_VMA0_START, PAGING64_KERNEL_END);
+   }
+   assert(v->vm_next == NULL);
 
    for (int i = 0; i < PAGING_MAX_SYMTBL_SZ; ++i)
       assert(mm->symrgtbl[i].rg_start == 0 && mm->symrgtbl[i].rg_end == 0 &&
@@ -500,9 +521,10 @@ static void test_init_mm_user(void)
    mm.pgd = NULL;
 
    assert(init_mm(&mm, &owner) == 0);
-   check_fresh_mm(&mm, PAGING64_USER_VMA0_START);
-   assert(mm.mmap->vm_limit == PAGING64_USER_END);
-   assert(LIVE() == before + 3); /* root, vma0, first free region */
+   check_fresh_mm(&mm, 1);
+   assert(PAGING64_USER_VMA0_START == PAGING64_SMALL_START);
+   assert(PAGING64_LARGE_LIMIT <= PAGING64_USER_END);
+   assert(LIVE() == before + 7); /* root, 3 zones, 3 first free regions */
 
    /* the page table is usable immediately */
    assert(pte_set_fpn(&mm, PGN(PAGING64_USER_VMA0_START), 5, NULL) == 0);
@@ -524,8 +546,7 @@ static void test_init_mm_kernel(void)
    struct mm_struct kmm;
    memset(&kmm, 0, sizeof(kmm));
    assert(init_mm(&kmm, NULL) == 0); /* os.c: init_mm(os.mm, NULL) */
-   check_fresh_mm(&kmm, PAGING64_KERNEL_VMA0_START);
-   assert(kmm.mmap->vm_limit == PAGING64_KERNEL_END);
+   check_fresh_mm(&kmm, 0);
 
    /* the single 57-bit layout (mm64.h) and its common.h aliases */
    assert(PAGING64_USER_START == 0x0000000000001000ULL);
@@ -553,7 +574,8 @@ static void test_init_mm_failure(void)
    long before = LIVE();
    struct pcb_t owner;
    memset(&owner, 0, sizeof(owner));
-   /* allocation order inside init_mm: root, vma0, first region */
+   /* allocation order inside init_mm: root, then each zone (vma, first
+    * region); failing in the 2nd zone also checks the rollback of the 1st */
    for (long k = 0; k < 3; ++k) {
       struct mm_struct mm;
       memset(&mm, 0, sizeof(mm));

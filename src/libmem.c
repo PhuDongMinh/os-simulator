@@ -90,24 +90,55 @@ static int dma_rg_busy(struct pcb_t *p, int sp, uint32_t rgid, int for_write)
   return 0;
 }
 
-/*enlist_vm_freerg_list - add new rg to freerg_list
- *@mm: memory region
- *@rg_elmt: new region
+/*enlist_vm_freerg_list - give a free region back to its vm area
+ *@mm: address space
+ *@rg_elmt: free region; rg_elmt->vmaid names the area (zone) it belongs to
  *
+ * The free list of the area is kept sorted by address and adjacent free
+ * blocks are merged, so freed space can serve bigger requests later (no
+ * creeping fragmentation inside a zone). Empty placeholder regions are
+ * dropped. rg_elmt is consumed (linked in, or freed when merged).
+ * Return 0, or -1 (rg_elmt not consumed) for an empty region / no area.
  */
 int enlist_vm_freerg_list(struct mm_struct *mm, struct vm_rg_struct *rg_elmt)
 {
-  struct vm_rg_struct *rg_node = mm->mmap->vm_freerg_list;
+  struct vm_area_struct *vma;
+  struct vm_rg_struct **link, *prev = NULL, *cur;
 
   if (rg_elmt->rg_start >= rg_elmt->rg_end)
     return -1;
+  vma = get_vma_by_num(mm, rg_elmt->vmaid);
+  if (vma == NULL || vma->vm_id != (unsigned long)rg_elmt->vmaid)
+    return -1;
 
-  if (rg_node != NULL)
-    rg_elmt->rg_next = rg_node;
+  /* drop empty placeholders, find the sorted insertion point */
+  link = &vma->vm_freerg_list;
+  while ((cur = *link) != NULL) {
+    if (cur->rg_start >= cur->rg_end) {
+      *link = cur->rg_next;
+      free(cur);
+      continue;
+    }
+    if (cur->rg_start > rg_elmt->rg_start)
+      break;
+    prev = cur;
+    link = &cur->rg_next;
+  }
+  rg_elmt->rg_next = *link;
+  *link = rg_elmt;
 
-  /* Enlist the new region */
-  mm->mmap->vm_freerg_list = rg_elmt;
-
+  /* merge with the next block, then with the previous one */
+  cur = rg_elmt->rg_next;
+  if (cur != NULL && rg_elmt->rg_end == cur->rg_start) {
+    rg_elmt->rg_end = cur->rg_end;
+    rg_elmt->rg_next = cur->rg_next;
+    free(cur);
+  }
+  if (prev != NULL && prev->rg_end == rg_elmt->rg_start) {
+    prev->rg_end = rg_elmt->rg_end;
+    prev->rg_next = rg_elmt->rg_next;
+    free(rg_elmt);
+  }
   return 0;
 }
 
@@ -124,65 +155,87 @@ struct vm_rg_struct *get_symrg_byid(struct mm_struct *mm, int rgid)
   return &mm->symrgtbl[rgid];
 }
 
+/* Bytes reserved for @size bytes in area @vmaid: the size rounded up to the
+ * zone quantum (MM64 macOS layout, mm64.h); the size itself otherwise. */
+static addr_t zone_block(int vmaid, addr_t size)
+{
+#ifdef MM64
+  return mm64_zone_block(vmaid, size);
+#else
+  (void)vmaid;
+  return size;
+#endif
+}
+
 /*__alloc - allocate a region memory
  *@caller: caller
- *@vmaid: ID vm area to alloc memory region
+ *@vmaid: ID vm area (zone) to alloc memory region
  *@rgid: memory region ID (used to identify variable in symbole table)
  *@size: allocated size
  *@alloc_addr: address of allocated memory region
  *
+ * The region is [start, start + size); a block of zone_block() bytes is
+ * reserved for it (the rest of the quantum stays unused until free).
+ * 1. first fit in the free list of the zone (space returned by free);
+ * 2. otherwise raise the zone's break by the block size (syscall INC):
+ *    only the pages not yet mapped are mapped, so SMALL / MEDIUM blocks
+ *    share pages instead of taking one page each.
+ * Return 0, or -1 if the zone is full or memory cannot be mapped (nothing
+ * is recorded then).
  */
 int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *alloc_addr)
 {
+  struct vm_rg_struct rgnode;
+  struct vm_area_struct *cur_vma;
+  addr_t block, old_sbrk;
+
+  if (caller == NULL || caller->mm == NULL || size == 0 ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ)
+    return -1;
+  block = zone_block(vmaid, size);
+
   /*Allocate at the toproof */
   pthread_mutex_lock(&mmvm_lock);
-  struct vm_rg_struct rgnode;
-  struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
-  int inc_sz=0;
-
-  if (get_free_vmrg_area(caller, vmaid, size, &rgnode) == 0)
+  cur_vma = get_vma_by_num(caller->mm, vmaid);
+  if (cur_vma == NULL)
   {
-    caller->mm->symrgtbl[rgid].rg_start = rgnode.rg_start;
-    caller->mm->symrgtbl[rgid].rg_end = rgnode.rg_end;
- 
-    *alloc_addr = rgnode.rg_start;
-
     pthread_mutex_unlock(&mmvm_lock);
-    return 0;
+    return -1;
   }
 
-  /* TODO get_free_vmrg_area FAILED handle the region management (Fig.6)*/
+  if (get_free_vmrg_area(caller, vmaid, block, &rgnode) == 0)
+  {
+    old_sbrk = rgnode.rg_start;
+  }
+  else
+  {
+    /* No free block: increase the limit of the zone to get space */
+    struct sc_regs regs;
 
-  /*Attempt to increate limit to get space */
+    old_sbrk = cur_vma->sbrk;
+    regs.a1 = SYSMEM_INC_OP;
+    regs.a2 = vmaid;
 #ifdef MM64
-  inc_sz = (uint32_t)(size/(int)PAGING64_PAGESZ);
-  inc_sz = inc_sz + 1;
+    regs.a3 = block;
 #else
-  inc_sz = PAGING_PAGE_ALIGNSZ(size);
+    regs.a3 = PAGING_PAGE_ALIGNSZ(size);
 #endif
-  int old_sbrk;
-  inc_sz = inc_sz + 1;
+    if (_syscall(caller->krnl, caller->pid, 17, &regs) != 0) /* SYSCALL 17 sys_memmap */
+    {
+      printf("[ALLOC] PID %u rg%d: no memory for %llu bytes\n",
+             caller->pid, rgid, (unsigned long long)size);
+      pthread_mutex_unlock(&mmvm_lock);
+      return -1;
+    }
+  }
 
-  old_sbrk = cur_vma->sbrk;
-
-  struct sc_regs regs;
-  regs.a1 = SYSMEM_INC_OP;
-  regs.a2 = vmaid;
-#ifdef MM64
-  regs.a3 = PAGING64_PAGE_ALIGNSZ(size);
-#else
-  regs.a3 = PAGING_PAGE_ALIGNSZ(size);
-#endif  
-  _syscall(caller->krnl, caller->pid, 17, &regs); /* SYSCALL 17 sys_memmap */
-  /*Successful increase limit */
   caller->mm->symrgtbl[rgid].rg_start = old_sbrk;
   caller->mm->symrgtbl[rgid].rg_end = old_sbrk + size;
-
+  caller->mm->symrgtbl[rgid].vmaid = vmaid;
   *alloc_addr = old_sbrk;
 
   pthread_mutex_unlock(&mmvm_lock);
   return 0;
-
 }
 
 /*__free - remove a region memory
@@ -194,13 +247,12 @@ int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *allo
  */
 int __free(struct pcb_t *caller, int vmaid, int rgid)
 {
-  pthread_mutex_lock(&mmvm_lock);
-
-  if (rgid < 0 || rgid > PAGING_MAX_SYMTBL_SZ)
-  {
-    pthread_mutex_unlock(&mmvm_lock);
+  (void)vmaid;                  /* the region knows its own zone */
+  if (caller == NULL || caller->mm == NULL ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ)
     return -1;
-  }
+
+  pthread_mutex_lock(&mmvm_lock);
 
   struct vm_rg_struct *rgnode = get_symrg_byid(caller->mm, rgid);
 
@@ -210,15 +262,25 @@ int __free(struct pcb_t *caller, int vmaid, int rgid)
     return -1;
   }
   struct vm_rg_struct *freerg_node = malloc(sizeof(struct vm_rg_struct));
+  if (freerg_node == NULL)
+  {
+    pthread_mutex_unlock(&mmvm_lock);
+    return -1;
+  }
+  /* give back the whole block reserved by __alloc */
+  freerg_node->vmaid = rgnode->vmaid;
   freerg_node->rg_start = rgnode->rg_start;
-  freerg_node->rg_end = rgnode->rg_end;
+  freerg_node->rg_end = rgnode->rg_start +
+                        zone_block(rgnode->vmaid, rgnode->rg_end - rgnode->rg_start);
   freerg_node->rg_next = NULL;
 
   rgnode->rg_start = rgnode->rg_end = 0;
+  rgnode->vmaid = 0;
   rgnode->rg_next = NULL;
 
-  /*enlist the obsoleted memory region */
-  enlist_vm_freerg_list(caller->mm, freerg_node);
+  /*enlist the obsoleted memory region (sorted, merged with neighbours) */
+  if (enlist_vm_freerg_list(caller->mm, freerg_node) != 0)
+    free(freerg_node);
 
   pthread_mutex_unlock(&mmvm_lock);
   return 0;
@@ -237,18 +299,29 @@ int liballoc(struct pcb_t *proc, addr_t size, uint32_t reg_index)
   if (dma_rg_busy(proc, DMA_SP_USER, reg_index, 1))
     return LIBMEM_DMA_BUSY;
 
-  int val = __alloc(proc, 0, reg_index, size, &addr);
+  /* macOS-style layout: the size class picks the zone (vm area) */
+#ifdef MM64
+  int zone = mm64_zone_of_size(size);
+#else
+  int zone = 0;
+#endif
+  int val = __alloc(proc, zone, reg_index, size, &addr);
   if (val == -1)
   {
     return -1;
   }
+#ifdef MM64
+  printf("[ALLOC] PID %u rg%u: %s zone [0x%llx, 0x%llx) size %llu, block %llu\n",
+         proc->pid, reg_index, mm64_zone_name(zone),
+         (unsigned long long)addr, (unsigned long long)(addr + size),
+         (unsigned long long)size, (unsigned long long)zone_block(zone, size));
+#endif
 #ifdef IODUMP
 #ifdef PAGETBL_DUMP
   print_pgtbl(proc, 0, -1); // print max TBL
 #endif
 #endif
 
-  /* By default using vmaid = 0 */
   return val;
 }
 
@@ -264,12 +337,22 @@ int libfree(struct pcb_t *proc, uint32_t reg_index)
   if (dma_rg_busy(proc, DMA_SP_USER, reg_index, 1))
     return LIBMEM_DMA_BUSY;
 
+#ifdef MM64
+  /* remembered for the log line: __free clears the region */
+  struct vm_rg_struct old = {0};
+  if (reg_index < PAGING_MAX_SYMTBL_SZ)
+    old = proc->mm->symrgtbl[reg_index];
+#endif
   int val = __free(proc, 0, reg_index);
   if (val == -1)
   {
     return -1;
   }
-printf("%s:%d\n",__func__,__LINE__);
+#ifdef MM64
+  printf("[FREE]  PID %u rg%u: %s zone [0x%llx, 0x%llx) back to the zone free list\n",
+         proc->pid, reg_index, mm64_zone_name(old.vmaid),
+         (unsigned long long)old.rg_start, (unsigned long long)old.rg_end);
+#endif
 #ifdef IODUMP
 #ifdef PAGETBL_DUMP
   print_pgtbl(proc, 0, -1); // print max TBL
@@ -829,6 +912,7 @@ int __kfree(struct pcb_t *caller, int vmaid, int rgid)
   /* Give the virtual range back to the kernel vma for reuse by __kmalloc */
   struct vm_rg_struct *freerg_node = malloc(sizeof(struct vm_rg_struct));
   if (freerg_node != NULL) {
+    freerg_node->vmaid = 0;     /* the kernel has one area */
     freerg_node->rg_start = rgnode->rg_start;
     freerg_node->rg_end = rgnode->rg_start + aligned_sz;
     freerg_node->rg_next = NULL;
@@ -898,6 +982,10 @@ int libkmem_free(struct pcb_t *caller, uint32_t reg_index)
 #endif
 /* More than the RAM can hold, so such a copy could not be fully resident */
 #define DMA_MAX_COPY (DMA_MAX_FRAMES * DMA_PAGESZ)
+/* Longest single RTL transfer. dpi_rtl_dma_copy() gives up after 100000
+ * cycles, which the RTL reaches near 32 KiB; contiguous pages (LARGE zone)
+ * are merged into runs of at most this length. */
+#define DMA_MAX_RUN ((addr_t)16 * 1024)
 
 struct dma_run {
   addr_t src;                   /* physical */
@@ -1162,7 +1250,8 @@ static int dma_build_runs(struct pcb_t *caller, const struct dma_rg *srg,
     if (dma_vtop(caller, srg, sva, &spa) != 0 || dma_vtop(caller, drg, dva, &dpa) != 0)
       goto fail;
 
-    if (have && cur.src + cur.len == spa && cur.dst + cur.len == dpa)
+    if (have && cur.src + cur.len == spa && cur.dst + cur.len == dpa &&
+        cur.len + seg <= DMA_MAX_RUN)
     {
       cur.len += seg;                 /* contiguous on both sides: extend */
     }
@@ -1303,6 +1392,40 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
 }
 
 
+/* Is region id rgid allocated in the caller's user space (alloc)? */
+static int copy_user_rg_ok(struct pcb_t *caller, uint32_t rgid)
+{
+  struct vm_rg_struct *rg = get_symrg_byid(caller->mm, rgid);
+  return rg != NULL && rg->rg_start != 0 && rg->rg_start < rg->rg_end;
+}
+
+/* Is region id rgid a kernel region of the caller (kmalloc)? */
+static int copy_kernel_rg_ok(struct pcb_t *caller, uint32_t rgid)
+{
+  int kslot = (rgid < PAGING_MAX_SYMTBL_SZ) ? caller->kmap_slot[rgid] : -1;
+  struct vm_rg_struct *rg = (kslot >= 0) ? get_symrg_byid(caller->krnl->mm, kslot) : NULL;
+  return rg != NULL && rg->rg_start != 0 && rg->rg_start < rg->rg_end;
+}
+
+/*
+ * Say exactly which operand of copy_from_user / copy_to_user is missing:
+ * its role (Nguồn / Đích), its space, its id, the instruction that should
+ * have created it, and whether the id exists in the OTHER space instead
+ * (a common mistake: passing a kmalloc id where a user id is expected).
+ */
+static void copy_report_missing(struct pcb_t *caller, const char *op,
+                                const char *role, int kernel, uint32_t rgid)
+{
+  printf("[Copy] Lỗi %s (PID %u): %s %s rg%u chưa được cấp phát, %s %u trước",
+         op, caller->pid, role, kernel ? "kernel" : "user", rgid,
+         kernel ? "kmalloc" : "alloc", rgid);
+  if (kernel && copy_user_rg_ok(caller, rgid))
+    printf("; rg%u là region user (alloc), không phải kernel", rgid);
+  else if (!kernel && copy_kernel_rg_ok(caller, rgid))
+    printf("; rg%u là region kernel (kmalloc), không phải user", rgid);
+  printf("\n");
+}
+
 int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
 {
   if (caller == NULL || caller->mm == NULL || caller->krnl == NULL ||
@@ -1322,10 +1445,14 @@ int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t desti
   int dst_kslot = caller->kmap_slot[destination];
   struct vm_rg_struct *dst_rg = (dst_kslot >= 0) ? get_symrg_byid(caller->krnl->mm, dst_kslot) : NULL;
 
-  // Kiểm tra sự tồn tại của vùng nhớ
-  if (src_rg == NULL || src_rg->rg_start == 0 || src_rg->rg_start >= src_rg->rg_end ||
-      dst_rg == NULL || dst_rg->rg_start == 0 || dst_rg->rg_start >= dst_rg->rg_end) {
-    printf("[Copy] Lỗi: Vùng nhớ Nguồn hoặc Đích chưa được cấp phát.\n");
+  // Kiểm tra sự tồn tại của vùng nhớ (báo rõ từng toán hạng thiếu)
+  int src_ok = src_rg != NULL && src_rg->rg_start != 0 && src_rg->rg_start < src_rg->rg_end;
+  int dst_ok = dst_rg != NULL && dst_rg->rg_start != 0 && dst_rg->rg_start < dst_rg->rg_end;
+  if (!src_ok || !dst_ok) {
+    if (!src_ok)
+      copy_report_missing(caller, "copy_from_user", "Nguồn", 0, source);
+    if (!dst_ok)
+      copy_report_missing(caller, "copy_from_user", "Đích", 1, destination);
     return -1;
   }
 
@@ -1380,10 +1507,14 @@ int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destina
   struct vm_rg_struct *src_rg = (src_kslot >= 0) ? get_symrg_byid(caller->krnl->mm, src_kslot) : NULL;
   struct vm_rg_struct *dst_rg = get_symrg_byid(caller->mm, destination);
 
-  // Kiểm tra sự tồn tại
-  if (src_rg == NULL || src_rg->rg_start == 0 || src_rg->rg_start >= src_rg->rg_end ||
-      dst_rg == NULL || dst_rg->rg_start == 0 || dst_rg->rg_start >= dst_rg->rg_end) {
-    printf("[Copy] Lỗi: Vùng nhớ Nguồn hoặc Đích chưa được cấp phát.\n");
+  // Kiểm tra sự tồn tại (báo rõ từng toán hạng thiếu)
+  int src_ok = src_rg != NULL && src_rg->rg_start != 0 && src_rg->rg_start < src_rg->rg_end;
+  int dst_ok = dst_rg != NULL && dst_rg->rg_start != 0 && dst_rg->rg_start < dst_rg->rg_end;
+  if (!src_ok || !dst_ok) {
+    if (!src_ok)
+      copy_report_missing(caller, "copy_to_user", "Nguồn", 1, source);
+    if (!dst_ok)
+      copy_report_missing(caller, "copy_to_user", "Đích", 0, destination);
     return -1;
   }
 

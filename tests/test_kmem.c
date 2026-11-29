@@ -98,7 +98,10 @@ static void test_contiguous_and_reuse(void)
   assert(__kfree(&p, 0, 1) == 0);
   assert(pte_get_entry(krnl.mm, OS_VADDR_PGN(a), NULL) == 0);  /* PTE cleared */
   assert(__kmalloc(&p, 0, 3, 2 * OS_PAGESZ, &c) == 0);
-  assert(c == a);                                     /* first fit reuse */
+  /* first fit reuse: the freed range is merged with older free space
+   * below it (sorted, coalesced free list), lowest address first; the
+   * kernel break did not grow and b is untouched */
+  assert(c <= a && c + 2 * OS_PAGESZ <= b);
 
   assert(__kfree(&p, 0, 2) == 0 && __kfree(&p, 0, 3) == 0);
   assert(free_frames() == RAM_FRAMES && used_frames() == 0);

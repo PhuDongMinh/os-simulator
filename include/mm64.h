@@ -41,6 +41,67 @@
 #define PAGING64_KERNEL_VMA0_START PAGING64_KERNEL_START
 #define PAGING64_PAGE_ALIGNSZ(sz) (DIV_ROUND_UP(sz,PAGING64_PAGESZ)*PAGING64_PAGESZ)
 
+/*
+ * macOS-style user address space (spec 2.2.1, appendix "MacOS Virtual
+ * Memory Regions"). Like the macOS malloc zones (tiny / small / large),
+ * every allocation goes to the zone of its SIZE CLASS, one vm area each:
+ *
+ *   0x0000000000000000 - 0x0000000000000fff  __PAGEZERO   never mapped
+ *   0x0000000000001000 - 0x0000000fffffffff  SMALL  (vma 0) <= 1 KiB,
+ *                                            16 B quantum, many blocks
+ *                                            share one page
+ *   0x0000001000000000 - 0x0000001fffffffff  MEDIUM (vma 1) <= 32 KiB,
+ *                                            512 B quantum
+ *   0x0000002000000000 - 0x0000007fffffffff  LARGE  (vma 2) > 32 KiB,
+ *                                            whole pages, page aligned,
+ *                                            physically contiguous frames
+ *                                            when possible (DMA friendly)
+ *   0x0000008000000000 - PAGING64_USER_END   reserved (stack, shared)
+ *
+ * Kernel space keeps one area (vma 0) at PAGING64_KERNEL_START (kmalloc).
+ */
+#define PAGING64_ZONE_SMALL   0
+#define PAGING64_ZONE_MEDIUM  1
+#define PAGING64_ZONE_LARGE   2
+#define PAGING64_NR_ZONES     3
+
+#define PAGING64_SMALL_START  ((addr_t)PAGING64_PAGESZ)        /* after __PAGEZERO */
+#define PAGING64_MEDIUM_START ((addr_t)0x0000001000000000ULL)
+#define PAGING64_LARGE_START  ((addr_t)0x0000002000000000ULL)
+#define PAGING64_LARGE_LIMIT  ((addr_t)0x0000007fffffffffULL)  /* last address */
+
+#define PAGING64_SMALL_MAX      1024UL          /* bytes */
+#define PAGING64_SMALL_QUANTUM  16UL
+#define PAGING64_MEDIUM_MAX     (32UL * 1024UL)
+#define PAGING64_MEDIUM_QUANTUM 512UL
+
+/* Zone (= vmaid) for an allocation of @size bytes */
+static inline int mm64_zone_of_size(addr_t size)
+{
+	if (size <= PAGING64_SMALL_MAX)
+		return PAGING64_ZONE_SMALL;
+	if (size <= PAGING64_MEDIUM_MAX)
+		return PAGING64_ZONE_MEDIUM;
+	return PAGING64_ZONE_LARGE;
+}
+
+/* Bytes actually reserved in @zone for @size bytes (size rounded up to
+ * the zone quantum; whole pages in LARGE) */
+static inline addr_t mm64_zone_block(int zone, addr_t size)
+{
+	addr_t q = (zone == PAGING64_ZONE_SMALL)  ? PAGING64_SMALL_QUANTUM :
+	           (zone == PAGING64_ZONE_MEDIUM) ? PAGING64_MEDIUM_QUANTUM :
+	                                            (addr_t)PAGING64_PAGESZ;
+	return (size + q - 1) / q * q;
+}
+
+static inline const char *mm64_zone_name(int zone)
+{
+	return (zone == PAGING64_ZONE_SMALL)  ? "SMALL" :
+	       (zone == PAGING64_ZONE_MEDIUM) ? "MEDIUM" :
+	       (zone == PAGING64_ZONE_LARGE)  ? "LARGE" : "?";
+}
+
 
 /* OFFSET */
 #define PAGING64_ADDR_OFFST_HIBIT 11
