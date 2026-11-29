@@ -15,7 +15,7 @@ os-simulator/
 │   ├── sys_mem.c       # Trình xử lý system call và tra cứu PCB theo PID
 │   └── ...             # Các tệp hỗ trợ khác
 ├── input/              # Các tệp cấu hình mô phỏng
-    └── proc/           #chương trình tiến trình mẫu
+    └── proc/           # Chương trình tiến trình mẫu
 ├── output/             # Kết quả đầu ra tham khảo
 ├── tests/              # Các kịch bản kiểm thử đơn vị và tích hợp 
 ├── Makefile            # Kịch bản biên dịch toàn bộ chương trình mô phỏng
