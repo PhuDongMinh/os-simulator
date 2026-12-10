@@ -1,0 +1,19 @@
+# Dau do CHI DOC: khong sua source, khong doi gia tri nao trong chuong trinh.
+set pagination off
+set confirm off
+set print thread-events off
+set print inferior-events off
+set debuginfod enabled off
+set exec-wrapper stdbuf -oL
+# CPU -> MMU: idx[PGD.P4D.PUD.PMD.PT]
+dprintf libmem.c:@UR@, "   [MMU] PID %u READ  VA 0x%lx idx[%lu.%lu.%lu.%lu.%lu] off 0x%lx -> FPN %d -> PA 0x%x : value %d\n", caller->pid, addr, (addr>>48)&511, (addr>>39)&511, (addr>>30)&511, (addr>>21)&511, (addr>>12)&511, addr&4095, fpn, phyaddr, *data
+dprintf libmem.c:@UW@, "   [MMU] PID %u WRITE VA 0x%lx idx[%lu.%lu.%lu.%lu.%lu] off 0x%lx -> FPN %d -> PA 0x%x : value %d\n", caller->pid, addr, (addr>>48)&511, (addr>>39)&511, (addr>>30)&511, (addr>>21)&511, (addr>>12)&511, addr&4095, fpn, phyaddr, value
+# Bo nho kernel (copy_from_user / copy_to_user)
+dprintf libmem.c:@KR@, "   [KMEM] PID %u read  VA 0x%lx -> FPN %lu -> PA 0x%lx : value %d\n", caller->pid, vaddr, fpn, phyaddr, *data
+dprintf libmem.c:@KW@, "   [KMEM] PID %u write VA 0x%lx -> FPN %lu -> PA 0x%lx : value %d\n", caller->pid, vaddr, fpn, phyaddr, value
+# Swap: RAM 8192 B, SWAP 16777216 B
+dprintf __swap_cp_page, "   [SWAP] device(%d B) frame %lu ==> device(%d B) frame %lu\n", mpsrc->maxsz, srcfpn, mpdst->maxsz, dstfpn
+# DMA: dia chi vat ly RTL nhan duoc
+dprintf dpi_rtl_dma_copy, "   [BUS] RTL DMA: src PA 0x%lx -> dst PA 0x%lx, %lu bytes\n", source, destination, length
+run
+quit

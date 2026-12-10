@@ -1,0 +1,9 @@
+1 8
+alloc 8192 1
+write 97 1 4095
+write 98 1 4096
+calc
+read 1 4095 2
+read 1 4096 3
+free 1
+alloc 8192 2

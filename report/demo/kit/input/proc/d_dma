@@ -1,0 +1,15 @@
+1 14
+alloc 2048 1
+kmalloc 100 2
+alloc 6144 3
+alloc 6144 4
+write 17 3 2047
+write 34 3 2048
+dma_memcpy 3 4 1792 512
+calc
+calc
+calc
+read 4 2047 5
+read 4 2048 6
+read 3 2047 7
+calc
