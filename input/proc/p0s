@@ -1,15 +1,12 @@
-1 14
+1 9
 calc
 alloc 300 0
-alloc 300 4
+alloc 304 1
+alloc 2000 4
 free 0
-alloc 100 1
-write 100 1 20
-read 1 20 20
-write 102 2 20
-read 2 20 20
-write 103 3 20
-read 3 20 20
-calc
+free 1
+alloc 608 1
+alloc 2097153 5
 free 4
-calc
+free 5
+
